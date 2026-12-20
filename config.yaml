@@ -1,0 +1,74 @@
+# Project configuration. Stage 3 (preprocessing) reads data/selection/split/features.
+seed: 42
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  results_dir: results
+  history_days: 730          # last N sales days kept for modelling (matches the EDA window)
+
+selection:
+  category: FOODS
+  stores: [CA_1, TX_1, WI_1]   # one store per state (CA, TX, WI)
+  n_items: 10                  # 10 items x 3 stores = 30 series
+  n_intermittent: 2            # at most 2 intermittent items (brief); all 2 slots used
+  min_mean_sales: 3.0          # smooth/erratic items: min store mean daily sales
+  max_zero_share: 0.20         # smooth/erratic items: max zero-sales share in any store
+  intermittent_min_mean: 1.0   # intermittent items: min store mean daily sales
+  min_erratic_items: 3         # at least this many items erratic in >= 1 store
+  # Final list, written by notebooks/03_data_preprocessing.ipynb:
+  # BEGIN selected_items
+  items: [FOODS_1_218, FOODS_2_204, FOODS_3_586, FOODS_3_295, FOODS_3_714, FOODS_3_694, FOODS_3_282, FOODS_3_587, FOODS_3_329, FOODS_2_360]
+  # END selected_items
+
+split:
+  val_days: 28                 # validation = 28 days before test
+  test_days: 28                # test = final 28 days
+
+features:
+  lags: [1, 7, 14, 28]
+  rolling_windows: [7, 28]     # rolling_mean_7, rolling_mean_28 (+ rolling_std_7)
+  warmup_days: 28              # = max(lags); first rows of each series are dropped
+
+# --- Later stages: NOT Walmart data. M5 has no costs, capacities or lead times. ---
+costs:   # ASSUMPTIONS, derived from sell_price (p). See report table "Cost assumptions".
+  unit_cost_ratio: 0.70          # unit cost c = 0.70 * p (~30% gross margin)
+  holding_rate_per_day: 0.0007   # h = 0.0007 * c per unit per day (~25%/year)
+  stockout_cost: margin          # per unit short = p - c
+  spoilage_cost: unit_cost       # per expired unit = c
+  shelf_life_days: {FOODS_1: 7, FOODS_2: 14, FOODS_3: 5}
+  order_fixed_cost: 1.0          # per order, per item-store-day with qty > 0 (one case of 6 covers it via margin)
+  case_pack: 6                   # orders are multiples of this
+  # Orders are placed daily over the 7-day horizon (one decision per item-store-day).
+  # Capacity limits inventory held; budget limits daily spend.
+  # Store limits: limits computed from the TRAIN split only (no leakage).
+  storage_capacity_days: 3.0     # max units ON HAND per store after each day's delivery = 3.0 x store mean daily demand (all 10 items)
+  daily_budget_ratio: 1.5        # max PURCHASE cost per store per day = 1.5 x store mean daily purchase cost (sum of sales x unit_cost)
+
+forecast:
+  horizon_days: 7              # orders are planned 7 days ahead: every feature must be known 7 days earlier
+  cv_folds: 3                  # rolling-origin CV folds INSIDE the train split
+  cv_fold_days: 28             # each fold validates on the next 28 days
+  n_jobs: -1
+  rf_grid:                     # small grid, selected by mean CV WAPE
+    n_estimators: [100, 300]
+    max_depth: [8, 16, null]
+    min_samples_leaf: [1, 5, 10]
+
+scenarios:
+  n_scenarios_opt: 200         # scenario set the GA optimises on
+  n_scenarios_eval: 1000       # separate set used to compare GA vs baseline
+  seed_opt: 101                # base seed of the optimisation sets (+ window index)
+  seed_eval: 202               # base seed of the evaluation sets (+ window index)
+  block_len: 7                 # residual block length = planning window length (days)
+  min_residuals: 28            # fewer residuals than this -> pool by demand_type
+  n_windows: 4                 # consecutive 7-day planning windows from the first test day
+
+# GA settings below are unvalidated PLACEHOLDERS, to be tuned in the GA stage.
+ga:
+  population_size: 100
+  generations: 200
+  crossover_rate: 0.8
+  mutation_rate: 0.05
+  tournament_size: 3
+  elitism: 2
