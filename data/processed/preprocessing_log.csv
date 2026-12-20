@@ -1,0 +1,11 @@
+step,rows_in,rows_out,rows_removed,reason
+1 select subset (series rows),30490,30,30460,"FOODS, CA_1/TX_1/WI_1, 10 items chosen from EDA candidates; counts are wide series rows"
+2 melt to long,30,58230,-58200,"30 series x 1941 days (expansion, not a removal)"
+3 merge calendar,58230,58230,0,left join on d (many_to_one); 0 unmatched rows
+4 merge prices,58230,58230,0,left join on store/item/week (many_to_one); unmatched kept as NaN price for step 5
+5 drop pre-launch rows,58230,52840,5390,price missing before first price record; units sold on those rows = 0
+6 forward-fill post-launch price gaps,52840,52840,0,0 gap rows filled within series (no 0 / global mean / back-fill)
+7 restrict to last 730 days,52840,21900,30940,history window (EDA classification window)
+7b flag unavailable periods,21900,21900,0,"1,857 rows flagged available=False, none dropped"
+8 drop warm-up rows,21900,21060,840,"first 28 rows per series have NaN lags/rolling (only NaN source, confirmed)"
+9 chronological split,21060,21060,0,labels only (train/val/test); no rows removed
