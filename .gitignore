@@ -1,2 +1,9 @@
+# virtual environments, caches
+.venv*/
+__pycache__/
+.pytest_cache/
+*.pyc
+# raw M5 data is not shipped (see data/raw/README.md)
 data/raw/*
 !data/raw/.gitkeep
+!data/raw/README.md
