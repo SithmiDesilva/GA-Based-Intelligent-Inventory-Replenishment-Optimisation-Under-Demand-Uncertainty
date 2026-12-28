@@ -108,25 +108,27 @@ def tune_baseline_z(ctx: ga.GAContext) -> tuple[float, dict]:
     return float(z), costs
 
 
-def make_ctx(spec: dict | None = None) -> ga.GAContext:
-    """GAContext for window `spec['window']` with optional cost overrides
-    (`spec['cost']`: keys of the config costs block) and residual scale
-    (`spec['resid_scale']`); the baseline z is re-tuned on its opt set."""
-    spec = spec or {}
-    ctx = ga.GAContext(spec.get("window", 1))
-    series = [tuple(x.split("|")) for x in ctx.win["series"]]
-    over = spec.get("cost") or {}
-    if over:
-        cfg = sim.load_cost_config()
-        cfg.update(over)
-        feats = pd.read_parquet(sim.FEATURES_PATH)
-        table = sim.window_cost_table(feats, cfg, ctx.win["dates"])
-        lim = sim.compute_store_limits(feats, cfg)
-        ctx.costs, ctx.limits = sim.build_sim_inputs(series, table, lim)
+def _build_ctx(spec: dict) -> ga.GAContext:
+    ctx = ga.GAContext(spec.get("window", 1), cost_over=spec.get("cost"),
+                       sim_over=spec.get("sim"))
     k = spec.get("resid_scale", 1.0)
     if k != 1.0:
         ctx.opt, ctx.ev, ctx.sigma = scaled_scenarios(ctx.window, k)
-    ctx.baseline_z = tune_baseline_z(ctx)[0]
+    return ctx
+
+
+def make_ctx(spec: dict | None = None) -> ga.GAContext:
+    """GAContext for window `spec['window']` with optional cost overrides
+    (`spec['cost']`: keys of the config costs block), simulator options
+    (`spec['sim']`: terminal_value / lead_time_days), and residual scale
+    (`spec['resid_scale']`).
+
+    `ctx.baseline_z` is the z of baseline 'rule_z_fixed': tuned on WINDOW 1's
+    opt scenarios under the same setting and used for every window."""
+    spec = spec or {}
+    ctx = _build_ctx(spec)
+    ctx1 = ctx if ctx.window == 1 else _build_ctx({**spec, "window": 1})
+    ctx.baseline_z = tune_baseline_z(ctx1)[0]
     return ctx
 
 
@@ -136,6 +138,41 @@ def summarize(ctx: ga.GAContext, x: np.ndarray) -> dict[str, float]:
     return {"opt_cost": o["mean_total_cost"], "eval_cost": e["mean_total_cost"],
             "eval_fill": e["fill_rate"],
             "eval_purchase_spend": e["purchase_spend"]}
+
+
+# ======================================== modelling options (Tasks 7, 8)
+def chain_actual(ctxs: list[ga.GAContext], xs: list[np.ndarray]
+                 ) -> list[dict[str, Any]]:
+    """Run the four windows one after another on the ACTUAL demand, carrying
+    the end-of-window stock (with ages) into the next window (sim.chain_windows).
+    Window 1 starts from its normal opening stock. Returns one policy_run
+    result per window (series costs in 'series_cost')."""
+    init, out = None, []
+    for ctx, x in zip(ctxs, xs):
+        r = ga.policy_run(ctx, x, ctx.actual[None].astype(float), init=init)
+        r["series_cost"] = bl.series_costs(r, ctx.costs)[0]
+        init = r["end_buckets"][0]                       # [N, L] by age
+        out.append(r)
+    return out
+
+
+def calibrate_store_delivery_cost(window: int = 1) -> dict[str, float]:
+    """costs.store_delivery_cost for fixed_cost_mode 'per_store_delivery'.
+
+    Chosen so that the rule_z_fixed baseline pays the SAME mean fixed spend
+    as under per_line: F = (mean fixed spend per_line) / (mean number of
+    store-days with at least one order), both on the window's opt scenarios.
+    """
+    ctx = make_ctx({"window": window, "cost": {"fixed_cost_mode": "per_line"}})
+    r = ga.policy_run(ctx, ga.baseline_genes(ctx), ctx.opt)
+    spend = r["cost_breakdown"]["fixed"]
+    plan = r["plan"]                                       # [S, N, T]
+    onehot = np.zeros((ctx.N, len(ctx.limits.capacity_units)))
+    onehot[np.arange(ctx.N), ctx.costs.store_idx] = 1.0
+    events = ((np.einsum("snt,nm->smt", (plan > 0).astype(float), onehot)
+               > 0).sum((1, 2))).mean()
+    return {"per_line_fixed_spend": spend, "store_delivery_events": events,
+            "store_delivery_cost": spend / events}
 
 
 # ============================================ 1a. primary: actual demand

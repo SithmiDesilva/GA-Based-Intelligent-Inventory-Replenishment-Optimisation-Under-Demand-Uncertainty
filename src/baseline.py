@@ -111,24 +111,30 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
     # [N] (policy GA). S_t = `cover` days of forecast starting at day t
     # (whole days + a fraction of the next; beyond day T the last forecast
     # is repeated) + z * sigma. cover = 2 reproduces f_t + f_{t+1} exactly.
+    # With a lead time L (sim.lead_time_days) the policy also covers the L
+    # days until an order arrives: s_t = f_t + ... + f_{t+L} + z*sigma and
+    # S_t covers `cover` + L days. L = 0 is the old policy exactly.
+    lead = int(costs.lead_time)
     zs = (np.asarray(z, dtype=float) * sigma)[:, None]          # [N, 1]
-    cov = np.broadcast_to(np.asarray(cover, dtype=float), (N,))
-    s_pt = forecast + zs                                        # [N, T]
+    cov = np.broadcast_to(np.asarray(cover, dtype=float), (N,)) + lead
+    fut = lambda k: forecast[:, np.minimum(np.arange(T) + k, T - 1)]  # noqa
+    s_pt = sum(fut(k) for k in range(lead + 1)) + zs            # [N, T]
     cover_fc = np.zeros((N, T))
-    for k in range(4):
+    for k in range(4 + lead):
         w = np.clip(cov - k, 0.0, 1.0)[:, None]                 # [N, 1]
-        f_k = forecast[:, np.minimum(np.arange(T) + k, T - 1)]
-        cover_fc = w * f_k if k == 0 else cover_fc + w * f_k
+        cover_fc = cover_fc + w * fut(k)
     S_pt = cover_fc + zs
 
-    stock = np.zeros((S, N, L)); stock[:, :, 0] = init_stock
+    stock = sim.init_buckets(init_stock, S, N, L)
+    pipe = [np.zeros((S, N)) for _ in range(lead)]              # on order
     plan = np.zeros((S, N, T), dtype=int)
     sold = np.zeros((S, N, T)); spoiled = np.zeros((S, N, T))
     hold = np.zeros((S, N, T)); onhand = np.zeros((S, N, T))
+    received = np.zeros((S, N, T))
     n_bud = n_cap = 0
     viol_b = 0.0
     for t in range(T):
-        pos = stock.sum(2)                                      # [S, N]
+        pos = stock.sum(2) + (sum(pipe) if lead else 0.0)       # [S, N]
         need = np.where(pos < s_pt[:, t], S_pt[:, t] - pos, 0.0)
         cases = np.ceil(np.clip(need, 0, None) / pack).astype(int)
         if enforce_limits:
@@ -145,16 +151,28 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
             cases = np.where(f < 1, np.floor(cases * f + 1e-9),
                              cases).astype(int)
         plan[:, :, t] = cases
+        if lead:                       # order of day t arrives on day t + lead
+            pipe.append(cases * pack)
+            arriving = pipe.pop(0)
+        else:
+            arriving = cases * pack
+        received[:, :, t] = arriving
         stock, onhand[:, :, t], sold[:, :, t], spoiled[:, :, t], \
-            hold[:, :, t] = sim.day_step(stock, cases * pack,
+            hold[:, :, t] = sim.day_step(stock, arriving,
                                          demand[:, :, t], expire_mask)
     units = plan * pack[None, :, None]
     lost = demand - sold
+    fixed_s = sim.fixed_cost_per_series(plan, costs)            # [S, N]
+    spoil_s = (spoiled * costs.spoilage[None, :, None]).sum(2)  # [S, N]
+    term_s = np.zeros((S, N))
+    if costs.terminal_value:
+        term_s = sim.terminal_charge(stock, sum(pipe) if lead else None,
+                                     costs)
     br = {
-        "fixed": ((plan > 0) * costs.fixed[None, :, None]).sum((1, 2)),
+        "fixed": fixed_s.sum(1),
         "holding": (hold * costs.holding[None, :, None]).sum((1, 2)),
         "stockout": (lost * costs.stockout[None, :, None]).sum((1, 2)),
-        "spoilage": (spoiled * costs.spoilage[None, :, None]).sum((1, 2)),
+        "spoilage": spoil_s.sum(1) + term_s.sum(1),
     }
     per_scn = sum(br.values())
     spend = np.einsum("snt,nm->smt", units * c[None, :, None], onehot)
@@ -175,18 +193,21 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
         "scaled_budget": n_bud / S, "scaled_capacity": n_cap / S,
         "n_store_days": M * T,
         "plan": plan, "sold": sold, "lost": lost, "spoiled": spoiled,
-        "received": units.astype(float), "end_stock": stock.sum(2),
-        "onhand": onhand, "hold": hold,
+        "received": received, "end_stock": stock.sum(2),
+        "onhand": onhand, "hold": hold, "end_buckets": stock,
+        "fixed_series": fixed_s, "terminal_series": term_s,
+        "on_order": sum(pipe) if lead else np.zeros((S, N)),
     }
 
 
 def series_costs(res: dict[str, Any], costs: sim.SimCosts) -> np.ndarray:
     """Cost of each series [S, N] from a `simulate_policy` result
     (fixed + holding + stockout + spoilage; sums to per_scenario_cost)."""
-    return ((res["plan"] > 0) * costs.fixed[None, :, None]
-            + res["hold"] * costs.holding[None, :, None]
-            + res["lost"] * costs.stockout[None, :, None]
-            + res["spoiled"] * costs.spoilage[None, :, None]).sum(2)
+    return (res["fixed_series"]
+            + (res["hold"] * costs.holding[None, :, None]
+               + res["lost"] * costs.stockout[None, :, None]
+               + res["spoiled"] * costs.spoilage[None, :, None]).sum(2)
+            + res["terminal_series"])
 
 
 def capacity_diagnosis(window: int = 1) -> pd.DataFrame:

@@ -66,9 +66,11 @@ def tuned_baseline_z() -> float:
 class GAContext:
     """Everything a GA run needs for one planning window (read-only)."""
 
-    def __init__(self, window: int = 1) -> None:
+    def __init__(self, window: int = 1, cost_over: dict | None = None,
+                 sim_over: dict | None = None) -> None:
         self.window = window
-        self.costs, self.limits, self.init, win = sim.load_sim_setup(window)
+        self.costs, self.limits, self.init, win = sim.load_sim_setup(
+            window, cost_over=cost_over, sim_over=sim_over)
         self.win = win
         self.forecast = win["forecast"]
         self.opt = win["scenarios_opt"].astype(float)
@@ -341,10 +343,14 @@ def load_policy_config() -> dict[str, Any]:
         return yaml.safe_load(f)["ga_policy"]
 
 
-def policy_run(ctx: GAContext, x, demand: np.ndarray) -> dict[str, Any]:
-    """The (s,S) policy with per-series genes x = [z (N), cover (N)]."""
+def policy_run(ctx: GAContext, x, demand: np.ndarray,
+               init: np.ndarray | None = None) -> dict[str, Any]:
+    """The (s,S) policy with per-series genes x = [z (N), cover (N)].
+    `init`: optional opening stock ([N] or age-bucketed [N, L]; chained
+    windows), default the window's opening stock."""
     x = np.asarray(x, dtype=float)
-    return bl.simulate_policy(ctx.forecast, demand, ctx.init, ctx.costs,
+    return bl.simulate_policy(ctx.forecast, demand,
+                              ctx.init if init is None else init, ctx.costs,
                               ctx.limits, x[:ctx.N], ctx.sigma,
                               cover=x[ctx.N:])
 
