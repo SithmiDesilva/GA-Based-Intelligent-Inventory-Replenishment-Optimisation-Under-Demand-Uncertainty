@@ -93,6 +93,7 @@ class GAContext:
         self.penalty = (load_ga_config()["penalty_multiplier"]
                         * float(c.unit_cost.max()))
         self.baseline_z = tuned_baseline_z()
+        self._shared = None
         series = [tuple(x.split("|")) for x in win["series"]]
         self.sigma = bl.residual_sigma(series)
 
@@ -349,9 +350,20 @@ def policy_run(ctx: GAContext, x, demand: np.ndarray) -> dict[str, Any]:
 
 
 def baseline_genes(ctx: GAContext) -> np.ndarray:
-    """The tuned baseline written as policy genes (z = best z, cover = 2)."""
+    """Baseline 'rule_z_fixed' as policy genes: the single z tuned on
+    window 1 (z = baseline_z) and cover = 2 days, for every series."""
     return np.concatenate([np.full(ctx.N, ctx.baseline_z),
                            np.full(ctx.N, 2.0)])
+
+
+def tuned_shared_genes(ctx: GAContext) -> np.ndarray:
+    """Baseline 'tuned_shared' as policy genes: one (z, cover) per window,
+    grid-searched on this window's opt scenarios (cached on the context)."""
+    if ctx._shared is None:
+        z, cov, _ = bl.tune_shared(ctx.forecast, ctx.opt, ctx.init, ctx.costs,
+                                   ctx.limits, ctx.sigma)
+        ctx._shared = np.concatenate([np.full(ctx.N, z), np.full(ctx.N, cov)])
+    return ctx._shared.copy()
 
 
 def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,

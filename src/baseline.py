@@ -34,6 +34,31 @@ def load_baseline_config() -> dict[str, Any]:
     return full["baseline"]
 
 
+def _grid(g: dict[str, float]) -> np.ndarray:
+    return np.round(np.arange(g["start"], g["stop"] + g["step"] / 2,
+                              g["step"]), 6)
+
+
+def tune_shared(forecast: np.ndarray, opt: np.ndarray, init: np.ndarray,
+                costs: sim.SimCosts, limits: sim.SimLimits,
+                sigma: np.ndarray, grids: dict | None = None
+                ) -> tuple[float, float, pd.DataFrame]:
+    """Baseline 'tuned_shared': ONE (z, cover) shared by all series, found by
+    grid search on the window's OPTIMISATION scenarios only (never on eval
+    or actual demand). Returns (z, cover, table of all grid cost values)."""
+    g = grids or load_baseline_config()["tuned_shared"]
+    rows = []
+    for z in _grid(g["z_grid"]):
+        for cov in _grid(g["cover_grid"]):
+            r = simulate_policy(forecast, opt, init, costs, limits, float(z),
+                                sigma, cover=float(cov))
+            rows.append({"z": float(z), "cover": float(cov),
+                         "mean_total_cost": r["mean_total_cost"]})
+    tab = pd.DataFrame(rows)
+    best = tab.loc[tab["mean_total_cost"].idxmin()]
+    return float(best["z"]), float(best["cover"]), tab
+
+
 def residual_sigma(series: list[tuple[str, str]],
                    path: Path = RESIDUAL_PATH,
                    sources: list[str] | str | None = "config") -> np.ndarray:
@@ -306,6 +331,16 @@ def run_baseline_checks() -> bool:
     check("7 cost(zero orders) > cost(forecast plan) > cost(tuned baseline)",
           zero_r["mean_total_cost"] > fc_r["mean_total_cost"]
           > bl_r["mean_total_cost"])
+    # 8 tuned_shared (per-window shared z, cover) is the grid argmin on opt
+    zs, cs, tab = tune_shared(fc, opt, init, costs, limits, sigma)
+    rs = simulate_policy(fc, opt, init, costs, limits, zs, sigma, cover=cs)
+    check("8 tuned_shared = grid argmin on the opt scenarios and <= any "
+          "grid point (z, cover=2)",
+          abs(rs["mean_total_cost"] - tab["mean_total_cost"].min()) < 1e-9
+          and tab["mean_total_cost"].min()
+          <= tab.query("cover == 2.0")["mean_total_cost"].min() + 1e-9,
+          f"z={zs}, cover={cs}, cost {rs['mean_total_cost']:.2f} vs rule "
+          f"{bl_r['mean_total_cost']:.2f}")
     print(f"\n{sum(results)}/{len(results)} baseline checks passed")
     return all(results)
 

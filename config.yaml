@@ -96,6 +96,12 @@ baseline:
   z: 1.65                       # default safety factor
   z_grid: [0, 0.25, 0.5, 1.0, 1.28, 1.65, 2.0, 2.5]   # z picked on window-1 OPTIMISATION scenarios
   # (s,S): s_t = f_t + z*sigma ; S_t = f_t + f_{t+1} + z*sigma ; sigma = residual std
+  # Task 3: two baselines are reported everywhere.
+  #   rule_z_fixed : the old baseline = ONE z tuned on window 1 only (z_grid above), cover = 2 days, used in every window
+  #   tuned_shared : per window, ONE shared (z, cover) grid-searched on that window's OPT scenarios only
+  tuned_shared:
+    z_grid: {start: 0.0, stop: 3.0, step: 0.25}
+    cover_grid: {start: 1.0, stop: 3.0, step: 0.25}
 
 # Policy-parameter GA (stage 6e): per series a safety factor z_i and a cover_i (days of forecast
 # to order up to) -> 60 real genes [z_1..z_30, cover_1..cover_30]. Fitness = mean mismatch cost
