@@ -48,6 +48,7 @@ POSITIVE_NUMERIC_KEYS = [
     "case_pack", "storage_capacity_days", "daily_budget_ratio",
 ]
 ALLOWED_MODES = {"stockout_cost": "margin", "spoilage_cost": "unit_cost"}
+PRICE_BASES = ("window", "last_known")
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,10 @@ def load_cost_config(path: str | Path = "config.yaml") -> dict[str, Any]:
         if cfg[key] != allowed:
             raise ValueError(f"costs.{key} must be '{allowed}' "
                              f"(only supported option), got {cfg[key]!r}")
+    cfg.setdefault("price_basis", "last_known")
+    if cfg["price_basis"] not in PRICE_BASES:
+        raise ValueError(f"costs.price_basis must be one of {PRICE_BASES}, "
+                         f"got {cfg['price_basis']!r}")
     shelf = cfg["shelf_life_days"]
     if not isinstance(shelf, dict) or not shelf:
         raise ValueError("costs.shelf_life_days must be a non-empty mapping")
@@ -728,7 +733,19 @@ def forecast_plan(forecast: np.ndarray, costs: SimCosts) -> np.ndarray:
     return np.ceil(forecast / costs.case_pack[:, None]).astype(int)
 
 
-def load_sim_setup(window: int = 1):
+def window_cost_table(features: pd.DataFrame, cfg: dict[str, Any],
+                      window_dates) -> pd.DataFrame:
+    """Cost table for a planning window under `cfg['price_basis']`:
+    'window' = prices valid on the window's first day (its own sell-price
+    week), 'last_known' = prices of the last data day (the old behaviour)."""
+    if cfg.get("price_basis", "last_known") == "window":
+        day = pd.Timestamp(str(window_dates[0]))
+    else:
+        day = features["date"].max()
+    return build_cost_table(features, cfg, day)
+
+
+def load_sim_setup(window: int = 1, features: pd.DataFrame | None = None):
     """Load everything the simulator needs for one planning window.
 
     Returns (costs, limits, init_stock, win) where win is the npz dict with
@@ -737,9 +754,10 @@ def load_sim_setup(window: int = 1):
     z = np.load(scenario_dir() / f"window_{window}.npz", allow_pickle=True)
     win = {k: z[k] for k in z.files}
     series = [tuple(x.split("|")) for x in win["series"]]
-    cost_table = pd.read_csv(COST_TABLE_PATH)
     limits_df = pd.read_csv(STORE_LIMITS_PATH)
-    features = pd.read_parquet(FEATURES_PATH)
+    if features is None:
+        features = pd.read_parquet(FEATURES_PATH)
+    cost_table = window_cost_table(features, load_cost_config(), win["dates"])
     costs, limits = build_sim_inputs(series, cost_table, limits_df)
     return costs, limits, initial_stock(features, series), win
 

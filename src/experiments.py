@@ -120,7 +120,7 @@ def make_ctx(spec: dict | None = None) -> ga.GAContext:
         cfg = sim.load_cost_config()
         cfg.update(over)
         feats = pd.read_parquet(sim.FEATURES_PATH)
-        table = sim.build_cost_table(feats, cfg, feats["date"].max())
+        table = sim.window_cost_table(feats, cfg, ctx.win["dates"])
         lim = sim.compute_store_limits(feats, cfg)
         ctx.costs, ctx.limits = sim.build_sim_inputs(series, table, lim)
     k = spec.get("resid_scale", 1.0)

@@ -36,6 +36,7 @@ costs:   # ASSUMPTIONS, derived from sell_price (p). See report table "Cost assu
   holding_rate_per_day: 0.0007   # h = 0.0007 * c per unit per day (~25%/year)
   stockout_cost: margin          # per unit short = (p - c) + goodwill_ratio x p
   spoilage_cost: unit_cost       # per expired unit = c
+  price_basis: window            # Task 6: window = unit cost / goodwill / holding from the sell price valid on the window's first day; last_known = old (price of the last data day, 2016-05-22, for every window)
   goodwill_ratio: 0.2            # ASSUMPTION: loss of customer goodwill per lost unit = 0.2 x p, added to the lost margin (p - c)
   # Objective = fixed + holding + stockout + spoilage. Purchase spend is REPORTED (and limited by the daily budget) but is not a cost:
   # sold units cost nothing, leftover sellable stock at day 7 carries over (no cost, no credit).
