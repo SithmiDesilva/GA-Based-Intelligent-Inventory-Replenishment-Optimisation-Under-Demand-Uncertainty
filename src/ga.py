@@ -366,6 +366,42 @@ def tuned_shared_genes(ctx: GAContext) -> np.ndarray:
     return ctx._shared.copy()
 
 
+GENE_SHARING = ("series", "item", "dept", "store")
+
+
+def gene_groups(ctx: GAContext, mode: str = "series"
+                ) -> tuple[np.ndarray, list[str]]:
+    """Group index [N] of every series for a gene-sharing mode and the group
+    labels. The chromosome holds one (z, cover) pair per group:
+    series 30 groups (60 genes), item 10 (20 genes: shared across the three
+    stores), dept 3 (6 genes: FOODS_1/2/3), store 3 (6 genes)."""
+    if mode not in GENE_SHARING:
+        raise ValueError(f"gene_sharing must be one of {GENE_SHARING}, "
+                         f"got {mode!r}")
+    series = [tuple(v.split("|")) for v in ctx.win["series"]]
+    key = {"series": lambda i, s: f"{i}|{s}",
+           "item": lambda i, s: i,
+           "dept": lambda i, s: i.rsplit("_", 1)[0],
+           "store": lambda i, s: s}[mode]
+    keys = [key(i, s) for i, s in series]
+    labels = sorted(set(keys), key=keys.index)
+    return np.array([labels.index(k) for k in keys]), labels
+
+
+def expand_genes(genes, idx: np.ndarray) -> np.ndarray:
+    """Reduced chromosome [z_g..., cover_g...] -> per-series x [2N] (the
+    simulator is unchanged: it always sees 30 z's and 30 covers)."""
+    genes = np.asarray(genes, dtype=float)
+    G = len(genes) // 2
+    return np.concatenate([genes[:G][idx], genes[G:][idx]])
+
+
+def shrinkage_penalty(x: np.ndarray, N: int) -> float:
+    """mean_i((z_i - mean z)^2 + (cover_i - mean cover)^2) of per-series x."""
+    z, c = x[:N], x[N:]
+    return float(np.mean((z - z.mean()) ** 2 + (c - c.mean()) ** 2))
+
+
 def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
                   verbose: bool = False, ctx: GAContext | None = None
                   ) -> dict[str, Any]:
@@ -379,14 +415,21 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
     random.seed(seed)
     np.random.seed(seed)
     N = ctx.N
-    low = [cfg["z_bounds"][0]] * N + [cfg["cover_bounds"][0]] * N
-    up = [cfg["z_bounds"][1]] * N + [cfg["cover_bounds"][1]] * N
+    # gene sharing (Task 4): chromosome of 2G genes, expanded to 2N per-series
+    # parameters before every simulation; optional shrinkage towards the mean
+    idx, labels = gene_groups(ctx, cfg.get("gene_sharing", "series"))
+    G = len(labels)
+    n_genes = 2 * G
+    lam = float(cfg.get("shrinkage_lambda", 0.0))
+    low = [cfg["z_bounds"][0]] * G + [cfg["cover_bounds"][0]] * G
+    up = [cfg["z_bounds"][1]] * G + [cfg["cover_bounds"][1]] * G
     n_pop = cfg["population_size"]
 
-    x0 = baseline_genes(ctx)
+    x0_full = baseline_genes(ctx)
+    x0 = np.concatenate([np.full(G, ctx.baseline_z), np.full(G, 2.0)])
     t0 = time.process_time()      # CPU time: not inflated by parallel jobs
     for _ in range(3):
-        policy_run(ctx, x0, ctx.opt)
+        policy_run(ctx, x0_full, ctx.opt)
     est = n_pop * (time.process_time() - t0) / 3
     n_scen = len(ctx.opt) if est <= cfg["max_secs_per_gen"] else 100
     demand = ctx.opt[:n_scen]
@@ -394,7 +437,9 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
         print(f"  estimated {est:.2f}s/generation -> {n_scen} scenarios")
 
     def fit(ind) -> float:
-        return policy_run(ctx, ind, demand)["mean_total_cost"]
+        x = expand_genes(ind, idx)
+        f = policy_run(ctx, x, demand)["mean_total_cost"]
+        return f + lam * shrinkage_penalty(x, N) if lam else f
 
     def clip(ind):
         for g in range(len(ind)):
@@ -403,11 +448,11 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
     n_seed = int(round(cfg["seeded_fraction"] * n_pop))
     if cfg["seeded_fraction"] > 0:
         n_seed = max(1, n_seed)
-    sd = np.array([cfg["perturb_sd"][0]] * N + [cfg["perturb_sd"][1]] * N)
+    sd = np.array([cfg["perturb_sd"][0]] * G + [cfg["perturb_sd"][1]] * G)
     pop = [creator.Individual(x0.tolist())] if n_seed > 0 else []
     while len(pop) < n_seed:
         pop.append(creator.Individual(
-            (x0 + np.random.normal(0, 1, 2 * N) * sd).tolist()))
+            (x0 + np.random.normal(0, 1, n_genes) * sd).tolist()))
         clip(pop[-1])
     while len(pop) < n_pop:
         pop.append(creator.Individual(
@@ -422,7 +467,10 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
     # optional (stage 7b): evaluation budget, poly-mutation per-gene prob,
     # memetic hill-climb of the best individuals every `memetic_every` gens
     max_evals = cfg.get("max_evals")
-    indpb = cfg.get("poly_indpb") or 1.0 / (2 * N)
+    # per-gene polynomial-mutation probability: absolute `poly_indpb`, else
+    # poly_indpb_k / n_genes (k = 1 reproduces the old 1/60; tuned k = 5)
+    indpb = min(1.0, cfg.get("poly_indpb")
+                or cfg.get("poly_indpb_k", 1.0) / n_genes)
     n_off_gen = n_pop - cfg["elitism"]
     every, top = cfg.get("memetic_every", 0), cfg.get("memetic_top", 2)
     mem_k = 0
@@ -474,9 +522,9 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
                 x, fx = np.array(pop[i]), pop[i].fitness.values[0]
                 for _ in range(mem_k):
                     child = x.copy()
-                    mask = np.random.random(2 * N) < 3.0 / (2 * N)
+                    mask = np.random.random(n_genes) < 3.0 / n_genes
                     if not mask.any():
-                        mask[np.random.randint(2 * N)] = True
+                        mask[np.random.randint(n_genes)] = True
                     child[mask] += np.random.normal(
                         0, 0.1 * (up_a - low_a)[mask])
                     child = np.clip(child, low_a, up_a)
@@ -497,9 +545,14 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
                   f"{rows[-1]['mean']:8.3f}  {rows[-1]['secs']:.2f}s/gen")
         if stale >= cfg["early_stop_patience"]:
             break
-    best = np.array(hof[0], dtype=float)
+    genes = np.array(hof[0], dtype=float)
+    best = expand_genes(genes, idx)
     r = policy_run(ctx, best, demand)
     return {"history": pd.DataFrame(rows), "best_x": best,
+            "best_genes": genes, "gene_sharing": cfg.get("gene_sharing",
+                                                        "series"),
+            "n_genes": n_genes, "gene_labels": labels,
+            "shrinkage_lambda": lam, "best_cost": float(r["mean_total_cost"]),
             "best_fitness": float(hof[0].fitness.values[0]),
             "baseline_fitness": float(baseline_fitness),
             "n_evals": n_evals, "secs": time.perf_counter() - t_start,
@@ -917,14 +970,72 @@ def policy_main(workers: int = 12, reuse_open_loop: bool = False) -> None:
         raise SystemExit("Policy GA checks failed")
 
 
+def run_gene_sharing_checks(window: int = 1, max_evals: int = 160) -> bool:
+    """PASS/FAIL checks of gene sharing, shrinkage and the evaluation budget."""
+    results = []
+
+    def check(name, cond, detail=""):
+        results.append(bool(cond))
+        print(f"{'PASS' if cond else 'FAIL'}  {name}"
+              + (f"  [{detail}]" if detail else ""))
+
+    ctx = GAContext(window)
+    want = {"series": 60, "item": 20, "dept": 6, "store": 6}
+    runs = {}
+    for mode, n in want.items():
+        idx, labels = gene_groups(ctx, mode)
+        r = run_policy_ga(window, 1, {"gene_sharing": mode,
+                                      "max_evals": max_evals}, ctx=ctx)
+        runs[mode] = r
+        z, c = r["best_x"][:ctx.N], r["best_x"][ctx.N:]
+        const = all(np.allclose(z[idx == k], z[idx == k][0])
+                    and np.allclose(c[idx == k], c[idx == k][0])
+                    for k in range(len(labels)))
+        check(f"gene_sharing={mode}: {n} genes, parameters constant within "
+              "each group, expanded to 60 per-series values",
+              r["n_genes"] == n and len(r["best_genes"]) == n and const
+              and r["best_x"].shape == (2 * ctx.N,))
+    check("evaluation budget respected by every variant",
+          all(r["n_evals"] <= max_evals for r in runs.values()),
+          str({k: r["n_evals"] for k, r in runs.items()}))
+    check("bounds respected (z in [0,3], cover in [1,3])",
+          all(r["best_x"][:ctx.N].min() >= 0 and r["best_x"][:ctx.N].max() <= 3
+              and r["best_x"][ctx.N:].min() >= 1
+              and r["best_x"][ctx.N:].max() <= 3 for r in runs.values()))
+    base = policy_run(ctx, baseline_genes(ctx), ctx.opt)["mean_total_cost"]
+    check("seeded + elitism: best opt cost <= tuned rule baseline",
+          all(r["best_cost"] <= base + 1e-9 for r in runs.values()),
+          f"baseline {base:.2f}, " + ", ".join(
+              f"{k} {r['best_cost']:.2f}" for k, r in runs.items()))
+    x = np.concatenate([np.full(ctx.N, 1.0), np.full(ctx.N, 2.0)])
+    check("shrinkage penalty is 0 for shared parameters and > 0 otherwise",
+          shrinkage_penalty(x, ctx.N) == 0
+          and shrinkage_penalty(runs["series"]["best_x"], ctx.N) > 0)
+    rl = run_policy_ga(window, 1, {"gene_sharing": "series",
+                                   "max_evals": max_evals,
+                                   "shrinkage_lambda": 2.0}, ctx=ctx)
+    pen = 2.0 * shrinkage_penalty(rl["best_x"], ctx.N)
+    check("shrinkage_lambda > 0: fitness = opt cost + lambda x penalty",
+          abs(rl["best_fitness"] - (rl["best_cost"] + pen)) < 1e-6,
+          f"{rl['best_fitness']:.3f} = {rl['best_cost']:.3f} + {pen:.3f}")
+    r0 = run_policy_ga(window, 1, {"gene_sharing": "series",
+                                   "max_evals": max_evals}, ctx=ctx)
+    check("same seed reproduces the identical run",
+          np.array_equal(r0["best_x"], runs["series"]["best_x"]))
+    print(f"\n{sum(results)}/{len(results)} gene-sharing checks passed")
+    return all(results)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--reuse-openloop", action="store_true")
-    ap.add_argument("--mode", choices=["openloop", "policy"],
+    ap.add_argument("--mode", choices=["openloop", "policy", "checks"],
                     default="openloop")
     ap.add_argument("--workers", type=int, default=11)
     a = ap.parse_args()
+    if a.mode == "checks":
+        raise SystemExit(0 if run_gene_sharing_checks() else 1)
     if a.mode == "policy":
         policy_main(a.workers, a.reuse_openloop)
     else:

@@ -107,16 +107,26 @@ baseline:
 # to order up to) -> 60 real genes [z_1..z_30, cover_1..cover_30]. Fitness = mean mismatch cost
 # on the 200 opt scenarios of the (s,S) policy; budget/capacity handled by the policy's scaling.
 ga_policy:
-  population_size: 60
-  generations: 100
+  # Task 5: tuned settings (stage 7b tuning: population 40, per-gene mutation 5/n_genes, SBX eta 5) are the
+  # defaults; every run is bounded by the same evaluation budget (max_evals) instead of by generations.
+  # Legacy (stage 6e) values: population_size 60, generations 100, sbx_eta 15, poly_indpb_k 1, no max_evals.
+  population_size: 40
+  generations: 1000000          # bounded by max_evals
   tournament_size: 3
-  crossover_rate: 0.9           # SBX, eta 15
-  sbx_eta: 15
-  mutation_rate: 1.0            # per individual; polynomial mutation, eta 20, per-gene prob 1/60
+  crossover_rate: 0.9           # SBX
+  sbx_eta: 5
+  mutation_rate: 1.0            # per individual; polynomial mutation, eta 20
   poly_eta: 20
+  poly_indpb_k: 5               # per-gene mutation probability = poly_indpb_k / n_genes (5/60 for 60 genes)
   elitism: 2
-  early_stop_patience: 20
+  early_stop_patience: 1000000
+  max_evals: 5860               # evaluation budget of every GA run (= 60 + 58 x 100, the legacy budget)
   seeded_fraction: 0.10         # tuned baseline (all z = best z, cover 2) + small perturbations
+  # Task 4: gene sharing. series = 60 genes (z_i, cover_i per series), item = 20 (shared across stores),
+  # dept = 6 (FOODS_1/2/3), store = 6 (CA_1/TX_1/WI_1). The chromosome is expanded to 60 per-series parameters.
+  gene_sharing: series
+  shrinkage_lambda: 0.0         # fitness += lambda * mean((z_i - mean z)^2 + (cover_i - mean cover)^2)
+  final_variant: series         # variant used for the headline results / API; set from opt+eval scenarios only (see report)
   z_bounds: [0.0, 3.0]
   cover_bounds: [1.0, 3.0]
   perturb_sd: [0.1, 0.05]       # sd of the perturbation of z_i, cover_i for seeded individuals
