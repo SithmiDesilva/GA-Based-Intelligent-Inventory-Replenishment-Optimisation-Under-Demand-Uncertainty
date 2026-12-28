@@ -35,12 +35,27 @@ def load_baseline_config() -> dict[str, Any]:
 
 
 def residual_sigma(series: list[tuple[str, str]],
-                   path: Path = RESIDUAL_PATH) -> np.ndarray:
-    """Residual std [N] per series from the residual pool (CV + val only)."""
+                   path: Path = RESIDUAL_PATH,
+                   sources: list[str] | str | None = "config") -> np.ndarray:
+    """Residual std [N] per series from the residual pool (CV + val only).
+
+    sources="config": with scenarios.residual_split = "disjoint" only the
+    optimisation sources (CV folds) are used, so the policy never sees the
+    validation residuals that generate the evaluation scenarios;
+    with "shared" the whole pool (old behaviour). A list selects explicitly.
+    """
     pool = pd.read_parquet(path)
     if set(pool["source"].astype(str)) - {"cv_fold_1", "cv_fold_2",
                                           "cv_fold_3", "val"}:
         raise ValueError("residual pool contains non-train/val sources")
+    if isinstance(sources, str) and sources == "config":
+        with open(ROOT / "config.yaml", encoding="utf-8") as f:
+            sc = yaml.safe_load(f)["scenarios"]
+        sources = (sc["opt_sources"]
+                   if sc.get("residual_split", "shared") == "disjoint"
+                   else None)
+    if sources is not None:
+        pool = pool[pool["source"].astype(str).isin(sources)]
     sd = pool.groupby([pool["item_id"].astype(str),
                        pool["store_id"].astype(str)])["residual"].std()
     return sd.loc[series].to_numpy(float)
@@ -136,8 +151,17 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
         "n_store_days": M * T,
         "plan": plan, "sold": sold, "lost": lost, "spoiled": spoiled,
         "received": units.astype(float), "end_stock": stock.sum(2),
-        "onhand": onhand,
+        "onhand": onhand, "hold": hold,
     }
+
+
+def series_costs(res: dict[str, Any], costs: sim.SimCosts) -> np.ndarray:
+    """Cost of each series [S, N] from a `simulate_policy` result
+    (fixed + holding + stockout + spoilage; sums to per_scenario_cost)."""
+    return ((res["plan"] > 0) * costs.fixed[None, :, None]
+            + res["hold"] * costs.holding[None, :, None]
+            + res["lost"] * costs.stockout[None, :, None]
+            + res["spoiled"] * costs.spoilage[None, :, None]).sum(2)
 
 
 def capacity_diagnosis(window: int = 1) -> pd.DataFrame:

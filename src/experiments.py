@@ -80,16 +80,21 @@ def scaled_scenarios(window: int, k: float):
     Returns (opt [200,N,T], eval [1000,N,T], sigma [N]) where sigma is the
     std of the scaled residuals (the policy 'knows' the uncertainty level).
     """
-    z = np.load(sim.SCENARIO_DIR / f"window_{window}.npz", allow_pickle=True)
+    z = np.load(sim.scenario_dir() / f"window_{window}.npz", allow_pickle=True)
     series = [tuple(x.split("|")) for x in z["series"]]
     test_fc = pd.read_parquet(TEST_FC)
     win = scn.planning_windows(test_fc, 4, 7)[window - 1]
     pool = pd.read_parquet(bl.RESIDUAL_PATH)
     pool["residual"] = pool["residual"] * k
-    opt = scn.generate_scenarios(win, pool, 200, int(z["seed_opt"]))
-    ev = scn.generate_scenarios(win, pool, 1000, int(z["seed_eval"]))
-    sd = pool.groupby([pool["item_id"].astype(str),
-                       pool["store_id"].astype(str)])["residual"].std()
+    cfg = scn.load_config()
+    opt = scn.generate_scenarios(win, pool, 200, int(z["seed_opt"]),
+                                 sources=scn.pool_sources("opt", cfg=cfg))
+    ev = scn.generate_scenarios(win, pool, 1000, int(z["seed_eval"]),
+                                sources=scn.pool_sources("eval", cfg=cfg))
+    src = scn.pool_sources("opt", cfg=cfg)          # sigma: opt residuals only
+    sp = pool if src is None else pool[pool["source"].astype(str).isin(src)]
+    sd = sp.groupby([sp["item_id"].astype(str),
+                     sp["store_id"].astype(str)])["residual"].std()
     return opt.astype(float), ev.astype(float), sd.loc[series].to_numpy(float)
 
 
@@ -133,6 +138,58 @@ def summarize(ctx: ga.GAContext, x: np.ndarray) -> dict[str, float]:
             "eval_purchase_spend": e["purchase_spend"]}
 
 
+# ============================================ 1a. primary: actual demand
+def series_actual_cost(ctx: ga.GAContext, x: np.ndarray) -> np.ndarray:
+    """Cost of each of the N series on the ACTUAL demand of the window
+    (policy genes x = [z (N), cover (N)]); sums to the policy's total."""
+    r = ga.policy_run(ctx, x, ctx.actual[None].astype(float))
+    return bl.series_costs(r, ctx.costs)[0]
+
+
+def paired_series_tests(costs: dict[str, np.ndarray],
+                        pairs: list[tuple[str, str]], n_boot: int = 10000,
+                        seed: int = 0) -> pd.DataFrame:
+    """PRIMARY comparison: paired tests on ACTUAL-demand cost per series.
+
+    costs[method] is [W, N] (windows x series). For each (a, b): Wilcoxon
+    signed-rank over all W*N paired (window, series) costs and per window
+    (n = N); the bootstrap CI resamples SERIES (the same series in every
+    window), not scenarios. Positive improvement = a is cheaper than b.
+    """
+    rng = np.random.default_rng(seed)
+    rows = []
+    for a, b in pairs:
+        ca, cb = np.asarray(costs[a], float), np.asarray(costs[b], float)
+        W, N = ca.shape
+        d = cb - ca                                          # [W, N]
+
+        def wil(v):
+            try:
+                return float(stats.wilcoxon(v, zero_method="wilcox",
+                                            alternative="two-sided").pvalue)
+            except ValueError:
+                return 1.0
+
+        idx = rng.integers(0, N, (n_boot, N))
+        boot_d = d[:, idx].sum(axis=(0, 2))                  # [n_boot]
+        boot_b = cb[:, idx].sum(axis=(0, 2))
+        imp = 100 * boot_d / boot_b
+        row = {"test": "actual_demand_per_series (primary)",
+               "comparison": f"{a} vs {b}", "n_pairs": W * N,
+               "total_cost_a": ca.sum(), "total_cost_b": cb.sum(),
+               "mean_diff_b_minus_a_per_series_window": d.mean(),
+               "improvement_pct": 100 * d.sum() / cb.sum(),
+               "ci95_low_pct": float(np.percentile(imp, 2.5)),
+               "ci95_high_pct": float(np.percentile(imp, 97.5)),
+               "a_cheaper_series_pct": 100 * float((d > 0).mean()),
+               "wilcoxon_p": wil(d.ravel())}
+        for w in range(W):
+            row[f"p_window{w + 1}"] = wil(d[w])
+            row[f"improvement_pct_window{w + 1}"] = 100 * d[w].sum() / cb[w].sum()
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 # ======================================================= 1. significance
 def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
                rng: np.random.Generator) -> dict[str, Any]:
@@ -146,7 +203,8 @@ def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
         stat, p = float(w.statistic), float(w.pvalue)
     except ValueError:
         stat, p = np.nan, 1.0
-    return {"test": "paired_scenarios", "window": window, "comparison": name,
+    return {"test": "in-sample scenario cost (eval scenarios)",
+            "window": window, "comparison": name,
             "n": len(d), "mean_cost_a": a.mean(), "mean_cost_b": b.mean(),
             "mean_diff_b_minus_a": d.mean(),
             "ci95_low": np.percentile(boot, 2.5),

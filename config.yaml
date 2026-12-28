@@ -34,8 +34,11 @@ features:
 costs:   # ASSUMPTIONS, derived from sell_price (p). See report table "Cost assumptions".
   unit_cost_ratio: 0.70          # unit cost c = 0.70 * p (~30% gross margin)
   holding_rate_per_day: 0.0007   # h = 0.0007 * c per unit per day (~25%/year)
-  stockout_cost: margin          # per unit short = p - c
+  stockout_cost: margin          # per unit short = (p - c) + goodwill_ratio x p
   spoilage_cost: unit_cost       # per expired unit = c
+  goodwill_ratio: 0.2            # ASSUMPTION: loss of customer goodwill per lost unit = 0.2 x p, added to the lost margin (p - c)
+  # Objective = fixed + holding + stockout + spoilage. Purchase spend is REPORTED (and limited by the daily budget) but is not a cost:
+  # sold units cost nothing, leftover sellable stock at day 7 carries over (no cost, no credit).
   shelf_life_days: {FOODS_1: 7, FOODS_2: 14, FOODS_3: 5}
   order_fixed_cost: 1.0          # per order, per item-store-day with qty > 0 (one case of 6 covers it via margin)
   case_pack: 6                   # orders are multiples of this
@@ -63,12 +66,54 @@ scenarios:
   block_len: 7                 # residual block length = planning window length (days)
   min_residuals: 28            # fewer residuals than this -> pool by demand_type
   n_windows: 4                 # consecutive 7-day planning windows from the first test day
+  # Task 2: where opt / eval scenarios draw their residual blocks from.
+  #   shared   : both from the whole pool (old behaviour: eval is in-sample, 82-96% of eval blocks == opt blocks)
+  #   disjoint : opt from the CV-fold residuals, eval from the validation residuals only (no shared days)
+  residual_split: disjoint
+  opt_sources: [cv_fold_1, cv_fold_2, cv_fold_3]
+  eval_sources: [val]
+  min_blocks: 20               # warn if a pool has fewer valid 7-day blocks than this
 
-# GA settings below are unvalidated PLACEHOLDERS, to be tuned in the GA stage.
+# GA (stage 6c). Chromosome = 210 ints (30 series x 7 days, series-major) = cases ordered.
 ga:
   population_size: 100
   generations: 200
-  crossover_rate: 0.8
-  mutation_rate: 0.05
   tournament_size: 3
+  crossover: uniform            # uniform | twopoint
+  crossover_rate: 0.8           # cxpb
+  cx_indpb: 0.5                 # uniform crossover per-gene swap prob
+  mutation_rate: 0.2            # mutpb (per individual)
+  mutation_gene_k: 1            # per-gene mutation prob = k / 210
+  mutation_steps: [1, 2]        # gene change of +/- 1 or 2 cases
   elitism: 2
+  early_stop_patience: 30       # generations without improvement
+  seeded_fraction: 0.10         # forecast plan + baseline plan (+ small mutations)
+  bound_days: 3.0               # gene upper bound = ceil(3 x max daily forecast / case_pack)
+  penalty_multiplier: 10        # capacity penalty per unit over = 10 x max unit cost
+  seeds: [1, 2, 3, 4, 5]
+
+baseline:
+  z: 1.65                       # default safety factor
+  z_grid: [0, 0.25, 0.5, 1.0, 1.28, 1.65, 2.0, 2.5]   # z picked on window-1 OPTIMISATION scenarios
+  # (s,S): s_t = f_t + z*sigma ; S_t = f_t + f_{t+1} + z*sigma ; sigma = residual std
+
+# Policy-parameter GA (stage 6e): per series a safety factor z_i and a cover_i (days of forecast
+# to order up to) -> 60 real genes [z_1..z_30, cover_1..cover_30]. Fitness = mean mismatch cost
+# on the 200 opt scenarios of the (s,S) policy; budget/capacity handled by the policy's scaling.
+ga_policy:
+  population_size: 60
+  generations: 100
+  tournament_size: 3
+  crossover_rate: 0.9           # SBX, eta 15
+  sbx_eta: 15
+  mutation_rate: 1.0            # per individual; polynomial mutation, eta 20, per-gene prob 1/60
+  poly_eta: 20
+  elitism: 2
+  early_stop_patience: 20
+  seeded_fraction: 0.10         # tuned baseline (all z = best z, cover 2) + small perturbations
+  z_bounds: [0.0, 3.0]
+  cover_bounds: [1.0, 3.0]
+  perturb_sd: [0.1, 0.05]       # sd of the perturbation of z_i, cover_i for seeded individuals
+  seeds: [1, 2, 3, 4, 5]
+  other_window_seeds: [1, 2, 3]
+  max_secs_per_gen: 5           # above this, evaluate on the first 100 scenarios

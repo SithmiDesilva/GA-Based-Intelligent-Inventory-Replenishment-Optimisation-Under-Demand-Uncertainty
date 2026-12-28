@@ -31,7 +31,17 @@ CONFIG_PATH = ROOT / "config.yaml"
 FEATURES_PATH = ROOT / "data" / "processed" / "features.parquet"
 COST_TABLE_PATH = ROOT / "data" / "processed" / "cost_table.csv"
 STORE_LIMITS_PATH = ROOT / "data" / "processed" / "store_limits.csv"
-SCENARIO_DIR = ROOT / "data" / "processed" / "scenarios"
+SCENARIO_ROOT = ROOT / "data" / "processed" / "scenarios"
+
+
+def scenario_dir(split: str | None = None) -> Path:
+    """Folder of window_k.npz for a residual split (config scenarios.
+    residual_split: 'shared' = old, 'disjoint' = independent eval set)."""
+    if split is None:
+        with open(ROOT / "config.yaml", encoding="utf-8") as f:
+            split = yaml.safe_load(f)["scenarios"].get("residual_split",
+                                                       "shared")
+    return SCENARIO_ROOT / split
 
 POSITIVE_NUMERIC_KEYS = [
     "unit_cost_ratio", "goodwill_ratio", "holding_rate_per_day", "order_fixed_cost",
@@ -724,7 +734,7 @@ def load_sim_setup(window: int = 1):
     Returns (costs, limits, init_stock, win) where win is the npz dict with
     scenarios_opt/_eval, forecast, actual and series.
     """
-    z = np.load(SCENARIO_DIR / f"window_{window}.npz", allow_pickle=True)
+    z = np.load(scenario_dir() / f"window_{window}.npz", allow_pickle=True)
     win = {k: z[k] for k in z.files}
     series = [tuple(x.split("|")) for x in win["series"]]
     cost_table = pd.read_csv(COST_TABLE_PATH)
