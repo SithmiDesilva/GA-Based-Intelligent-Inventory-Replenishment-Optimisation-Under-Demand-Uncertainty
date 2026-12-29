@@ -1,4 +1,4 @@
-method_id,opt_cost,in_sample_scenario_cost,variant,n_genes,selected
+method_id,opt_cost,heldout_eval_scenario_cost,variant,n_genes,selected
 ga:dept,162.28820634181693,198.32745987934265,dept,6,True
 ga:dept_seeded,162.23976186119648,198.4305966756404,dept_seeded,6,False
 ga:item,153.04129358328146,200.9612165223529,item,20,False
