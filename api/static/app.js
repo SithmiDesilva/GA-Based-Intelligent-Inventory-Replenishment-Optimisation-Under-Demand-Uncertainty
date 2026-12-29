@@ -328,20 +328,23 @@ function normaliseOptimise(r) {
     breakdown: r.cost_breakdown, fill: r.fill_rate,
     params: r.series.map((s) => ({ item_id: s.item_id, store_id: s.store_id, z: s.z, cover: s.cover_days })) };
 }
+const OPTIMISE_BODY = {
+  ga: { method: "policy_ga", gene_sharing: "dept" },
+  tuned: { method: "tuned_shared" },   // saved per-week (z, cover), results/tuned_shared_params.csv
+  basic: { method: "baseline" },
+};
 function policyFor(week, method) {
-  return once(`plan:${week}:${method}`, async () => {
-    if (method === "ga") return normaliseOptimise(await api("/optimise", { window_start: week, method: "policy_ga", gene_sharing: "dept" }));
-    if (method === "basic") return normaliseOptimise(await api("/optimise", { window_start: week, method: "baseline" }));
-    // tuned rule: one (z, cover) per week, saved in results/tuned_shared_params.csv
-    const [summary, health, series] = await Promise.all([getSummary(), getHealth(), getSeries()]);
-    const k = health.windows.indexOf(week) + 1;
-    const p = summary.tuned_rule_params.find((r) => r.setting === "main" && Number(r.window) === k);
-    if (!p) throw new FriendlyError("The tuned rule's settings for this week are not in the saved results.");
-    const n = series.length;
-    const r = await api("/simulate", { window_start: week, params: { z: Array(n).fill(p.z), cover: Array(n).fill(p.cover) } });
-    const e = r.eval_scenarios;
-    return { mean: e.cost_mean, p5: e.cost_p5, p95: e.cost_p95, breakdown: e.cost_breakdown, fill: e.fill_rate,
-      params: series.map((s) => ({ item_id: s.item_id, store_id: s.store_id, z: p.z, cover: p.cover })) };
+  return once(`plan:${week}:${method}`, async () =>
+    normaliseOptimise(await api("/optimise", { window_start: week, ...OPTIMISE_BODY[method] })));
+}
+// the same policy (its exact z and cover per item) run on the week's real demand
+function realFor(week, method) {
+  return once(`real:${week}:${method}`, async () => {
+    const pol = await policyFor(week, method);
+    const z = {}, cover = {};
+    pol.params.forEach((p) => { const k = `${p.item_id}|${p.store_id}`; z[k] = p.z; cover[k] = p.cover; });
+    const r = await api("/simulate", { window_start: week, params: { z, cover } });
+    return r.actual_demand;
   });
 }
 async function loadPlan() {
@@ -349,7 +352,8 @@ async function loadPlan() {
   const week = $("plan-week").value, m = plan.method;
   $("plan-cards").classList.add("skeleton");
   try {
-    const [sel, basic] = await Promise.all([policyFor(week, m), policyFor(week, "basic")]);
+    const [sel, basic, selReal, basicReal] = await Promise.all([policyFor(week, m), policyFor(week, "basic"),
+      realFor(week, m), realFor(week, "basic")]);
     plan.sel = sel; plan.basic = basic;
     $("plan-cost").textContent = money(sel.mean);
     $("plan-cost-range").textContent = `Usually between ${money(sel.p5)} and ${money(sel.p95)} (90% of simulated weeks)`;
@@ -365,7 +369,12 @@ async function loadPlan() {
       $("plan-saving-sub").textContent = save > 0 ? `${money(basic.mean - sel.mean)} cheaper than the basic rule`
         : `Costs ${money(sel.mean - basic.mean)} more than the basic rule this week`;
     }
-    renderBreakdown();
+    $("plan-real").textContent = money(selReal.cost_mean);
+    const realSave = 100 * (basicReal.cost_mean - selReal.cost_mean) / basicReal.cost_mean;
+    $("plan-real-sub").textContent = m === "basic"
+      ? `The basic rule's cost on what customers actually bought`
+      : Math.abs(realSave) < 0.05 ? "Same as the basic rule on real demand"
+      : `${pct(realSave)} ${realSave > 0 ? "lower" : "higher"} than the basic rule on real demand (${money(basicReal.cost_mean)})`;    renderBreakdown();
     renderPolicy();
   } catch (e) { showError("plan-error", e); }
   finally { $("plan-cards").classList.remove("skeleton"); }
@@ -452,15 +461,23 @@ function renderHeadlines() {
         + `(GA ${pct(b.improvement_pct)} less, tuned rule ${pct(c.improvement_pct)} less).` });
   }
   if (j) {
+    // the stats test uses the GA run picked each week by planning cost; the chart below averages all runs
+    const avg = res.s.joint_replenishment.find((r) => r.setting === "store_delivery" && r.method === "ga:dept");
     const w = String(j.window_totals_a_cheaper || "").split("/");
+    const weeks = w.length === 2 ? (w[0] === w[1] ? `all ${w[1]} weeks` : `${w[0]} of ${w[1]} weeks`) : null;
+    const sw = j.store_window_pairs ? `${whole(j.store_windows_a_cheaper)} of ${whole(j.store_window_pairs)} store-weeks` : null;
+    const where = [weeks, sw].filter(Boolean).join(" and ");
     cards.push({ label: "GA with a fee per store delivery", value: costWords(j.improvement_pct), good: j.improvement_pct > 0 && j.ci95_low_pct > 0,
-      text: `When every store delivery has a fee, the GA cost ${pct(j.improvement_pct)} ${j.improvement_pct > 0 ? "less" : "more"} than the tuned rule`
-        + (w.length === 2 ? ` and was cheaper in ${w[0]} of ${w[1]} weeks` : "")
-        + (j.ci95_low_pct > 0 ? ". The whole likely range is a saving: its clearest win." : ".") });
+      sub: `${pct(j.improvement_pct)} for the run picked each week by planning cost`
+        + (avg && avg.n_seeds > 1 ? `; ${pct(avg.actual_vs_tuned_shared_pct)} average of ${avg.n_seeds} runs` : ""),
+      text: `${j.improvement_pct > 0 ? "Cheaper" : "Costlier"} than the tuned rule`
+        + (where ? ` in ${where}` : "")
+        + `; likely range ${signedPct(j.ci95_low_pct)} to ${signedPct(j.ci95_high_pct)}.` });
   }
   $("results-cards").innerHTML = cards.map((k) => `
     <div class="card stat"><div class="label">${esc(k.label)}</div>
       <div class="value${k.good ? " good" : ""}">${esc(k.value)}</div>
+      ${k.sub ? `<div class="sub">${esc(k.sub)}</div>` : ""}
       <p class="takeaway">${esc(k.text)}</p></div>`).join("");
 }
 function renderR1() {
@@ -556,7 +573,8 @@ function renderR3() {
   const axisLabels = rows.map((r) => chartLabel(r.method));
   const best = vals.indexOf(Math.max(...vals));
   $("r3-takeaway").textContent = vals[best] > 0
-    ? `${SETTING_LABEL[st]}: ${labels[best]} saves ${pct(vals[best])} against the tuned rule, the largest saving of any method here.`
+    ? `${SETTING_LABEL[st]}: ${labels[best]} saves ${pct(vals[best])} against the tuned rule`
+      + (rows[best].n_seeds > 1 ? ` (average of ${rows[best].n_seeds} runs)` : "") + `, the largest saving of any method here.`
     : `${SETTING_LABEL[st]}: no method beats the tuned rule here.`;
   $("r3-table").innerHTML = table(["Method", "Cost on real demand (4 weeks)", "Range over runs", "Saving vs tuned rule"],
     [...rows, tuned].filter(Boolean).map((r) => [methodLabel(r.method), money(r.actual_mean),
