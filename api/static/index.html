@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Store replenishment dashboard</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/pastel.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="dash">
+  <div class="wrap">
+    <header class="top">
+      <h1>Store replenishment dashboard</h1>
+      <p class="lede">Daily orders and weekly plans for 10 fresh-food products in three stores,
+        and how the genetic algorithm (GA) compares with simpler ordering rules.</p>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button role="tab" id="tab-order" aria-controls="panel-order" aria-selected="true" data-tab="order">Today's order</button>
+      <button role="tab" id="tab-plan" aria-controls="panel-plan" aria-selected="false" data-tab="plan" tabindex="-1">Plan a week</button>
+      <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false" data-tab="results" tabindex="-1">Results</button>
+    </nav>
+
+    <!-- ============================================================ 1 -->
+    <section class="panel" id="panel-order" role="tabpanel" aria-labelledby="tab-order">
+      <h2>Today's order</h2>
+      <p class="hint">Pick your store and today's date, check the stock on the shelf, and get the number
+        of cases to order. Orders come from the GA's stored ordering policy.</p>
+      <div class="alert" id="order-error" role="alert" hidden></div>
+      <div class="controls">
+        <label class="field">Store
+          <select id="order-store"></select>
+        </label>
+        <label class="field">Date
+          <select id="order-date"></select>
+        </label>
+        <button class="btn" id="order-go" type="button">Get today's order</button>
+      </div>
+
+      <div class="card">
+        <h3>Stock on hand</h3>
+        <p class="hint" id="order-prefill-note">Prefilled with an example: the stock at the start of this week.
+          Type your own counts (units on the shelf).</p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr>
+              <th>Item</th><th>Department</th><th class="num">Shelf life</th>
+              <th class="num">On hand (units)</th><th class="num">Cases to order</th><th class="num">Units</th>
+            </tr></thead>
+            <tbody id="order-rows"><tr><td colspan="6" class="loading">Loading products…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" id="order-result" hidden>
+        <p class="summary-line" id="order-summary"></p>
+        <p class="hint" id="order-detail" style="margin:0"></p>
+      </div>
+    </section>
+
+    <!-- ============================================================ 2 -->
+    <section class="panel" id="panel-plan" role="tabpanel" aria-labelledby="tab-plan" hidden>
+      <h2>Plan a week</h2>
+      <p class="hint">See what an ordering policy is expected to cost over a 7-day week, tested on
+        1,000 simulated weeks of demand that were not used to build it.</p>
+      <div class="alert" id="plan-error" role="alert" hidden></div>
+      <div class="controls">
+        <label class="field">Week
+          <select id="plan-week"></select>
+        </label>
+        <div class="field" role="group" aria-labelledby="plan-method-label">
+          <span id="plan-method-label">Ordering policy</span>
+          <div class="seg" id="plan-method">
+            <button type="button" data-method="ga" aria-pressed="true">GA (department settings)</button>
+            <button type="button" data-method="tuned" aria-pressed="false">Tuned rule</button>
+            <button type="button" data-method="basic" aria-pressed="false">Basic rule</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cards" id="plan-cards">
+        <div class="card stat"><div class="label">Expected cost for the week</div>
+          <div class="value" id="plan-cost">–</div><div class="sub" id="plan-cost-range">&nbsp;</div></div>
+        <div class="card stat"><div class="label">Demand met from stock (fill rate)</div>
+          <div class="value" id="plan-fill">–</div><div class="sub">Share of customer demand served</div></div>
+        <div class="card stat"><div class="label">Cost vs basic rule</div>
+          <div class="value" id="plan-saving">–</div><div class="sub" id="plan-saving-sub">&nbsp;</div></div>
+      </div>
+
+      <div class="card">
+        <h3>Where the money goes</h3>
+        <p class="takeaway-line" id="plan-breakdown-takeaway">&nbsp;</p>
+        <ul class="legend" id="plan-breakdown-legend"></ul>
+        <div class="chart-box short"><canvas id="plan-breakdown-chart" role="img"
+          aria-label="Expected cost for the week split into ordering, storage, lost sales and waste"></canvas></div>
+        <details class="table-view"><summary>Show as table</summary>
+          <div class="table-scroll" id="plan-breakdown-table"></div></details>
+      </div>
+
+      <div class="card">
+        <h3>Policy for each product</h3>
+        <p class="hint">Each product is reordered when stock drops below what is expected to sell over
+          its <b>days of cover</b>, plus a <b>safety stock</b> buffer (z: 0 = none, higher = more buffer
+          against surprise demand).</p>
+        <div class="controls" style="margin-bottom:12px">
+          <label class="field">Store
+            <select id="plan-store"></select>
+          </label>
+        </div>
+        <div class="table-scroll" id="plan-policy"></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ 3 -->
+    <section class="panel" id="panel-results" role="tabpanel" aria-labelledby="tab-results" hidden>
+      <h2>Results</h2>
+      <p class="hint">How each method did on the real demand of the four test weeks
+        (25 April to 22 May 2016). All numbers come from the saved evaluation in <code>results/</code>.</p>
+      <div class="alert" id="results-error" role="alert" hidden></div>
+
+      <div class="cards" id="results-cards"></div>
+
+      <div class="card">
+        <h3>Real cost by method</h3>
+        <p class="takeaway-line" id="r1-takeaway">&nbsp;</p>
+        <div class="controls" style="margin-bottom:12px">
+          <div class="seg" id="r1-week" role="group" aria-label="Week"></div>
+        </div>
+        <div class="chart-box"><canvas id="r1-chart" role="img" aria-label="Cost on real demand per method"></canvas></div>
+        <p class="hint" style="margin:10px 0 0">Search methods: the run with the lowest planning cost
+          in each week. Highlighted: the GA variant chosen in advance; darker grey: the tuned rule it is compared with.</p>
+        <details class="table-view"><summary>Show as table</summary>
+          <div class="table-scroll" id="r1-table"></div></details>
+      </div>
+
+      <div class="card">
+        <h3>More settings to tune is not better</h3>
+        <p class="takeaway-line" id="r2-takeaway">&nbsp;</p>
+        <ul class="legend" id="r2-legend"></ul>
+        <div class="chart-box"><canvas id="r2-chart" role="img" aria-label="Average weekly cost by how many settings the GA tunes"></canvas></div>
+        <details class="table-view"><summary>Show as table</summary>
+          <div class="table-scroll" id="r2-table"></div></details>
+      </div>
+
+      <div class="card">
+        <h3>Other cost situations</h3>
+        <p class="takeaway-line" id="r3-takeaway">&nbsp;</p>
+        <div class="controls" style="margin-bottom:12px">
+          <div class="seg" id="r3-setting" role="group" aria-label="Situation"></div>
+        </div>
+        <div class="chart-box"><canvas id="r3-chart" role="img" aria-label="Saving versus the tuned rule per method"></canvas></div>
+        <p class="hint" style="margin:10px 0 0">Saving on real demand compared with the tuned rule,
+          average of 3 runs per search method. Green = cheaper than the tuned rule.</p>
+        <details class="table-view"><summary>Show as table</summary>
+          <div class="table-scroll" id="r3-table"></div></details>
+      </div>
+    </section>
+
+    <footer>
+      <span>Costs are in US dollars from M5 sell prices; ordering, storage and goodwill costs are
+        modelling assumptions.</span>
+      <a href="/docs">Developer API (/docs)</a>
+    </footer>
+  </div>
+</body>
+</html>
