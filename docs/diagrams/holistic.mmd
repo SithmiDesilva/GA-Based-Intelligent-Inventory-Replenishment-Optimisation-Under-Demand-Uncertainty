@@ -14,30 +14,44 @@ flowchart TB
     RAW --> PRE
   end
   subgraph L2["2. INTELLIGENCE (ML)"]
-    direction LR
+    direction TB
     RF["Random Forest<br/>forecaster, 7-day<br/>ahead, lags >= 7"]:::ml
-    RES["Residual pool<br/>(out-of-sample<br/>forecast errors)"]:::ml
-    SCN["Block-bootstrap<br/>demand scenarios<br/>200 opt / 1000 eval<br/>4 test weeks"]:::ml
-    RF --> RES
-    RES ==>|"risk / uncertainty"| SCN
+    subgraph POOLS[" "]
+      direction LR
+      CVR["OPT residual pool<br/>cross-validation<br/>folds 1-3"]:::ml
+      VR["EVAL residual pool<br/>validation period<br/>(22 blocks / store)"]:::ml
+    end
+    subgraph SETS[" "]
+      direction LR
+      SO["200 OPT scenarios<br/>per test week<br/>(fitting and search only)"]:::ml
+      SE["1000 EVAL scenarios<br/>per test week<br/>(held out: 0% shared blocks)"]:::ml
+    end
+    RF --> CVR
+    RF --> VR
+    CVR ==>|"block bootstrap"| SO
+    VR ==>|"block bootstrap"| SE
   end
   subgraph L3["3. OPTIMISATION (EA)"]
     direction LR
-    GA["Policy-parameter GA<br/>60 genes: z_i, cover_i<br/>fitness = mean cost<br/>over 200 scenarios"]:::opt
+    GA["Policy-parameter GA<br/>genes z, cover shared by<br/>series / item / dept / store<br/>fitness = mean cost<br/>over 200 OPT scenarios"]:::opt
     SIM["Inventory simulator<br/>FIFO perishability,<br/>mismatch cost,<br/>budget / capacity"]:::opt
+    BL["Baselines<br/>rule_z_fixed: one z (window 1)<br/>tuned_shared: one (z, cover)<br/>grid-searched per window"]:::cmp
+    SRCH["Other search methods<br/>hill climber, SPSA, Powell<br/>(same 60 parameters,<br/>same evaluation budget)"]:::cmp
     GA <--> SIM
-    CMP["Comparators<br/>(same simulator)<br/>(s,S) baseline<br/>open-loop GA<br/>hill climber<br/>L-BFGS-B, Nelder-Mead,<br/>Powell, SPSA, newsvendor"]:::cmp
-    SIM --> CMP
+    BL --> SIM
+    SRCH <--> SIM
   end
   subgraph L4["4. EVALUATION"]
     direction LR
-    EV["1000 eval scenarios<br/>+ actual test demand"]:::ev
-    ST["Wilcoxon /<br/>bootstrap CI"]:::ev
-    SE["Sensitivity"]:::ev
-    MC["Method<br/>comparison"]:::ev
-    EV --> ST
-    EV --> SE
-    EV --> MC
+    SEL["GA variant selection<br/>lowest EVAL-scenario cost<br/>(rule fixed in advance)"]:::ev
+    ACT["Actual test demand<br/>4 weeks, scored once"]:::ev
+    ST["Paired tests per series,<br/>store-window and window;<br/>series-bootstrap CI"]:::ev
+    CAL["Scenario calibration<br/>vs actual demand"]:::ev
+    JR["Joint replenishment and<br/>tight-budget settings"]:::ev
+    SEL --> ACT
+    ACT --> ST
+    ACT --> CAL
+    ACT --> JR
   end
   subgraph L5["5. DELIVERY"]
     direction LR
@@ -48,15 +62,18 @@ flowchart TB
   CFG["config.yaml<br/>costs, budget / capacity, split,<br/>scenarios, GA settings<br/>(shared by every layer)"]:::cfg
 
   L1 --> L2
-  L2 ==>|"risk / uncertainty"| L3
+  SO ==>|"risk / uncertainty"| L3
+  SE -.->|"held-out scoring"| L4
   L3 --> L4
   L3 --> L5
   L4 --- CFG
   L5 --- CFG
 
-  linkStyle 2,10 stroke:#C97B5D,stroke-width:6px
+  linkStyle 3,4,14 stroke:#C97B5D,stroke-width:6px
   style L1 fill:#EAF3FC,stroke:#5B8DB8,stroke-width:1.5px
   style L2 fill:#EDF8F2,stroke:#5FA37E,stroke-width:1.5px
+  style POOLS fill:#EDF8F2,stroke:#EDF8F2
+  style SETS fill:#EDF8F2,stroke:#EDF8F2
   style L3 fill:#F3EEFA,stroke:#8C7AB8,stroke-width:1.5px
   style L4 fill:#FCEFE8,stroke:#C97B5D,stroke-width:1.5px
   style L5 fill:#EAF3FC,stroke:#5B8DB8,stroke-width:1.5px
