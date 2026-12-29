@@ -1,4 +1,4 @@
-setting,method,n_seeds,opt_mean,scenario_mean,scenario_std,actual_mean,actual_std,actual_min,actual_max,fixed_mean,scenario_vs_tuned_shared_pct,actual_vs_tuned_shared_pct
+setting,method,n_seeds,opt_mean,heldout_eval_mean,heldout_eval_std,actual_mean,actual_std,actual_min,actual_max,fixed_mean,heldout_eval_vs_tuned_shared_pct,actual_vs_tuned_shared_pct
 main,rule_z_fixed,1,736.3452184449206,798.5602483539802,,718.5100808403575,,718.5100808403575,718.5100808403575,542.0,3.4478986514953758,-18.598423805713725
 main,tuned_shared,1,671.3062011544121,827.0770259795574,,605.8344266171789,,605.8344266171789,605.8344266171789,434.0,0.0,0.0
 main,ga:dept,3,649.2244615718027,793.00641887933,2.5906071999487224,622.9001520266011,17.62569401365218,605.977726323197,641.1536435047245,448.0,4.119399527495709,-2.816895947084537
