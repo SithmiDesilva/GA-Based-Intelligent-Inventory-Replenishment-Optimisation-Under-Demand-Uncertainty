@@ -162,54 +162,65 @@ def _on_hand(req: dict | None, ctx: ga.GAContext) -> np.ndarray:
     return x
 
 
-def _saved_policy(w: int, ctx: ga.GAContext) -> np.ndarray:
-    df = pd.read_csv(RESULTS / f"ga_policy_params_w{w}.csv")
+def _saved_policy(w: int, ctx: ga.GAContext,
+                  gene_sharing: str | None = None) -> np.ndarray | None:
+    """Saved best (by opt cost) GA parameters; None if not saved. With
+    `gene_sharing` the file of that variant, else the final variant's."""
+    name = (f"ga_policy_params_{gene_sharing}_w{w}.csv" if gene_sharing
+            else f"ga_policy_params_w{w}.csv")
+    if not (RESULTS / name).exists():
+        return None
+    df = pd.read_csv(RESULTS / name)
     df["key"] = df["item_id"] + "|" + df["store_id"]
     df = df.set_index("key").loc[list(ctx.win["series"])]
     return np.concatenate([df["z_ga"].to_numpy(), df["cover_ga"].to_numpy()])
 
 
-def _cached_hill(seed: int):
+def _cached_hill(seed: int, w: int):
     p = RESULTS / "experiments_cache.pkl"
     if not p.exists():
         return None
     with open(p, "rb") as f:
         c = pickle.load(f)
-    r = c.get(("method", "hill_base", seed))
-    return None if r is None else np.asarray(r["best_x"], float)
+    r = c.get(("main", "hill", w, seed))
+    return None if r is None else np.asarray(r["x"], float)
 
 
-def _genes(w: int, method: str, seed: int, n_gen, ratio) -> tuple:
+def _genes(w: int, method: str, seed: int, n_gen, ratio,
+           gene_sharing: str | None = None) -> tuple:
     """-> (genes [60], ctx, source). Uses saved results unless a re-run is
     requested (n_generations or budget_ratio given) or none is saved."""
     ctx = _ctx(w, ratio)
     rerun = n_gen is not None or ratio is not None
     if method == "baseline":
         return ga.baseline_genes(ctx), ctx, "tuned baseline (z, cover=2)"
-    key = (w, method, seed, n_gen, ratio)
+    key = (w, method, seed, n_gen, ratio, gene_sharing)
     if key in _GENES:
         return _GENES[key]
     if method == "policy_ga":
-        if not rerun:
-            out = (_saved_policy(w, ctx), ctx, "saved")
+        saved = None if rerun else _saved_policy(w, ctx, gene_sharing)
+        if saved is not None:
+            out = (saved, ctx, "saved")
         else:
             with _LOCK:
                 r = ga.run_policy_ga(
-                    w, seed, {"generations": n_gen or 30}, ctx=ctx)
+                    w, seed, {"generations": n_gen or 30, "max_evals": 0,
+                              "gene_sharing": gene_sharing or "series"},
+                    ctx=ctx)
             out = (np.asarray(r["best_x"], float), ctx, "rerun")
     else:  # hill_climber
-        x = _cached_hill(seed) if (not rerun and w == 1) else None
+        x = _cached_hill(seed, w) if not rerun else None
         if x is not None:
             out = (x, ctx, "saved")
         else:
             budget = int(min(max((n_gen or 20) * 58, 60), 5860))
-            spec = {"kind": "hill_base", "seed": seed, "budget": budget,
-                    "ctx": {"window": w,
-                            **({"cost": {"daily_budget_ratio": ratio}}
-                               if ratio is not None else {})}}
+            spec = {"setting": "main", "method": "hill", "window": w,
+                    "seed": seed, "budget": budget,
+                    "ctx": ({"cost": {"daily_budget_ratio": ratio}}
+                            if ratio is not None else {})}
             with _LOCK:
-                r = exp._search_job(spec)
-            out = (np.asarray(r["best_x"], float), ctx, "rerun")
+                r = exp.run_job(spec)
+            out = (np.asarray(r["x"], float), ctx, "rerun")
     _GENES[key] = out
     return out
 
@@ -312,7 +323,7 @@ def optimise(req: S.OptimiseRequest):
     t0 = time.perf_counter()
     w = _window(req.window_start)
     x, ctx, source = _genes(w, req.method, req.seed, req.n_generations,
-                            req.budget_ratio)
+                            req.budget_ratio, req.gene_sharing)
     oh = _on_hand(req.on_hand, ctx)
     r = ga.policy_run(ctx, x, ctx.ev)
     base = ga.policy_run(ctx, ga.baseline_genes(ctx), ctx.ev)["mean_total_cost"]

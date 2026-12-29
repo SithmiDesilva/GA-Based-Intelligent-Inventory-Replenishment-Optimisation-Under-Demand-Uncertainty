@@ -1,0 +1,39 @@
+flowchart TB
+  classDef gene fill:#E6DDF5,stroke:#8C7AB8,color:#3A3A44,stroke-width:1.5px
+  classDef sim fill:#D4EFDF,stroke:#5FA37E,color:#3A3A44,stroke-width:1.5px
+  classDef loop fill:#CFE3F7,stroke:#5B8DB8,color:#3A3A44,stroke-width:1.5px
+  classDef cost fill:#F8DCCF,stroke:#C97B5D,color:#3A3A44,stroke-width:1.5px
+  classDef out fill:#FFFFFF,stroke:#8A8A99,color:#3A3A44,stroke-width:1.5px
+
+  subgraph TOP[" "]
+  direction LR
+  subgraph EVO["Evolutionary loop (run_policy_ga)"]
+    direction TB
+    P0["Initial population: 40<br/>10% seeded with baseline<br/>(rule_z_fixed genes)"]:::loop
+    TS["Tournament selection<br/>size 3"]:::loop
+    CX["SBX crossover<br/>eta = 5, p = 0.9"]:::loop
+    MU["Polynomial mutation<br/>eta = 20, p_gene = 5/n_genes<br/>(bounded)"]:::loop
+    EL["Elitism: best 2<br/>carried over"]:::loop
+    ES["Stop: evaluation budget<br/>(5860 evaluations)"]:::loop
+    BEST["Best chromosome (n_genes)<br/>expanded to 60 params<br/>ga_policy_params_*_w*.csv"]:::out
+    P0 --> TS --> CX --> MU --> EL --> ES --> BEST
+    ES -->|"next generation"| TS
+  end
+  subgraph FIT["Fitness of one chromosome (policy_run)"]
+    direction TB
+    CH["Chromosome (gene_sharing):<br/>series 60 / item 20 /<br/>dept 6 / store 6 genes<br/>z in [0, 3], cover in [1, 3]"]:::gene
+    MAP["Map to 60 per-series params<br/>(z_i, cover_i) via group index"]:::gene
+    DEC["Decode to (s_t, S_t) per series<br/>s_t = f_t + z_i sigma_i<br/>S_t = sum_k w_k f_(t+k)<br/>+ z_i sigma_i<br/>w_k = clip(cover_i - k, 0, 1)"]:::gene
+    SP["simulate_policy() over 200<br/>optimisation scenarios x 7 days<br/>each day: order ceil((S_t - stock) / 6)<br/>cases when stock < s_t, then<br/><b>Repair (each simulated day):</b><br/>scale down over-budget / over-capacity<br/>store-days, floor to cases"]:::sim
+    FV["Fitness = mean cost over 200 opt scenarios<br/>+ shrinkage_lambda x mean((z_i - mean z)^2<br/>+ (cover_i - mean cover)^2)"]:::sim
+    CH --> MAP --> DEC --> SP --> FV
+  end
+  EVO <==>|"x / fitness"| FIT
+  end
+  subgraph SIDE["Cost terms and constraints (used by simulate_policy)"]
+    direction LR
+    K1["Fixed: per order line or<br/>per store delivery<br/>Holding: 0.0007 x unit cost<br/>per unit-day<br/>Stockout: (p - c) + 0.2 p<br/>per lost unit (goodwill)<br/>Spoilage: c per expired unit"]:::cost
+    K2["Daily budget per store:<br/>1.5 x mean daily purchase cost<br/>Capacity per store:<br/>3 x mean daily demand on hand"]:::cost
+  end
+  TOP --- SIDE
+  linkStyle 11 stroke:#8C7AB8,stroke-width:4px

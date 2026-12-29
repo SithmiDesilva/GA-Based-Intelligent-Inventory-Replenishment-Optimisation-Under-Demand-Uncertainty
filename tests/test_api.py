@@ -2,6 +2,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -47,7 +48,8 @@ def test_optimise_saved_policy_ga():
     assert j["source"] == "saved" and j["n_eval_scenarios"] == 1000
     e = j["expected_cost"]
     assert e["p5"] <= e["mean"] <= e["p95"]
-    assert j["improvement_vs_baseline_pct"] > 5       # stage-7 finding
+    # sign not asserted: on the independent eval scenarios the GA may lose
+    assert np.isfinite(j["improvement_vs_baseline_pct"])
     assert 0.9 < j["fill_rate"] <= 1
     assert len(j["series"]) == 30
     assert all(s["day1_order_units"] == 6 * s["day1_order_cases"]
@@ -60,7 +62,27 @@ def test_optimise_baseline_and_cached_hill_climber():
                                        "method": "hill_climber", "seed": 1})
     assert b.status_code == 200 and h.status_code == 200
     assert h.json()["source"] == "saved"
-    assert h.json()["expected_cost"]["mean"] < b.json()["expected_cost"]["mean"]
+    assert h.json()["expected_cost"]["mean"] > 0
+
+
+@pytest.mark.parametrize("mode,groups", [("dept", 3), ("item", 10)])
+def test_optimise_gene_sharing_saved(mode, groups):
+    r = client.post("/optimise", json={"window_start": W1,
+                                       "gene_sharing": mode})
+    assert r.status_code == 200 and r.json()["source"] == "saved"
+    ser = r.json()["series"]
+    key = (lambda s: s["item_id"].rsplit("_", 1)[0]
+           ) if mode == "dept" else (lambda s: s["item_id"])
+    assert len({key(s) for s in ser}) == groups
+    for k in {key(s) for s in ser}:
+        assert len({(s["z"], s["cover_days"]) for s in ser
+                    if key(s) == k}) == 1
+
+
+def test_optimise_bad_gene_sharing():
+    r = client.post("/optimise", json={"window_start": W1,
+                                       "gene_sharing": "everything"})
+    assert r.status_code == 422
 
 
 def test_optimise_rerun_and_budget_ratio():

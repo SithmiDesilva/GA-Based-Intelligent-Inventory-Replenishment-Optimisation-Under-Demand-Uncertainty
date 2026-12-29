@@ -1,0 +1,62 @@
+flowchart TB
+  classDef data fill:#CFE3F7,stroke:#5B8DB8,color:#3A3A44,stroke-width:1.5px
+  classDef ml fill:#D4EFDF,stroke:#5FA37E,color:#3A3A44,stroke-width:1.5px
+  classDef opt fill:#E6DDF5,stroke:#8C7AB8,color:#3A3A44,stroke-width:1.5px
+  classDef cmp fill:#FFFFFF,stroke:#8C7AB8,color:#3A3A44,stroke-width:1.5px
+  classDef ev fill:#F8DCCF,stroke:#C97B5D,color:#3A3A44,stroke-width:1.5px
+  classDef dl fill:#CFE3F7,stroke:#5B8DB8,color:#3A3A44,stroke-width:1.5px
+  classDef cfg fill:#FAF8F5,stroke:#8A8A99,color:#3A3A44,stroke-width:1.5px
+
+  subgraph L1["1. DATA"]
+    direction LR
+    RAW["M5 sales,<br/>calendar, prices"]:::data
+    PRE["Preprocessing<br/>30 series = 10 FOODS items<br/>x CA_1 / TX_1 / WI_1<br/>features, time split,<br/>availability flags"]:::data
+    RAW --> PRE
+  end
+  subgraph L2["2. INTELLIGENCE (ML)"]
+    direction LR
+    RF["Random Forest<br/>forecaster, 7-day<br/>ahead, lags >= 7"]:::ml
+    RES["Residual pool<br/>(out-of-sample<br/>forecast errors)"]:::ml
+    SCN["Block-bootstrap<br/>demand scenarios<br/>200 opt / 1000 eval<br/>4 test weeks"]:::ml
+    RF --> RES
+    RES ==>|"risk / uncertainty"| SCN
+  end
+  subgraph L3["3. OPTIMISATION (EA)"]
+    direction LR
+    GA["Policy-parameter GA<br/>60 genes: z_i, cover_i<br/>fitness = mean cost<br/>over 200 scenarios"]:::opt
+    SIM["Inventory simulator<br/>FIFO perishability,<br/>mismatch cost,<br/>budget / capacity"]:::opt
+    GA <--> SIM
+    CMP["Comparators<br/>(same simulator)<br/>(s,S) baseline<br/>open-loop GA<br/>hill climber<br/>L-BFGS-B, Nelder-Mead,<br/>Powell, SPSA, newsvendor"]:::cmp
+    SIM --> CMP
+  end
+  subgraph L4["4. EVALUATION"]
+    direction LR
+    EV["1000 eval scenarios<br/>+ actual test demand"]:::ev
+    ST["Wilcoxon /<br/>bootstrap CI"]:::ev
+    SE["Sensitivity"]:::ev
+    MC["Method<br/>comparison"]:::ev
+    EV --> ST
+    EV --> SE
+    EV --> MC
+  end
+  subgraph L5["5. DELIVERY"]
+    direction LR
+    API["FastAPI<br/>/forecast /optimise<br/>/simulate /order"]:::dl
+    MGR["Store manager"]:::dl
+    API --> MGR
+  end
+  CFG["config.yaml<br/>costs, budget / capacity, split,<br/>scenarios, GA settings<br/>(shared by every layer)"]:::cfg
+
+  L1 --> L2
+  L2 ==>|"risk / uncertainty"| L3
+  L3 --> L4
+  L3 --> L5
+  L4 --- CFG
+  L5 --- CFG
+
+  linkStyle 2,10 stroke:#C97B5D,stroke-width:6px
+  style L1 fill:#EAF3FC,stroke:#5B8DB8,stroke-width:1.5px
+  style L2 fill:#EDF8F2,stroke:#5FA37E,stroke-width:1.5px
+  style L3 fill:#F3EEFA,stroke:#8C7AB8,stroke-width:1.5px
+  style L4 fill:#FCEFE8,stroke:#C97B5D,stroke-width:1.5px
+  style L5 fill:#EAF3FC,stroke:#5B8DB8,stroke-width:1.5px
