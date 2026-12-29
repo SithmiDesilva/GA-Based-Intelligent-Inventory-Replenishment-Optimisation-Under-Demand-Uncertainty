@@ -82,10 +82,10 @@ A single page for non-technical viewers (`api/static/index.html`, `app.js`, `pas
 | Tab | For | What it shows |
 |---|---|---|
 | Today's order | store manager | store and date, stock on hand per item (prefilled with the week's opening stock), cases and units to order (`POST /order`); out-of-stock rows highlighted |
-| Plan a week | planner | expected weekly cost with its 5-95% range, fill rate and cost vs the basic rule, cost breakdown and the per-product policy, for the GA (department settings), the tuned rule or the basic rule (`POST /optimise`, `POST /simulate`) |
+| Plan a week | planner | on 1,000 simulated weeks: expected weekly cost with its 5-95% range, fill rate and cost vs the basic rule; the same policy's cost on the week's real demand and its saving vs the basic rule there; cost breakdown and the per-product policy, for the GA (department settings), the tuned rule or the basic rule (`POST /optimise`, `POST /simulate`) |
 | Results | evaluation | real-demand cost by method and week, genes vs cost, joint replenishment and tight budget, headline comparisons (`GET /results/summary`) |
 
-"Basic rule" is `rule_z_fixed`, "tuned rule" is `tuned_shared` (its saved per-week z and cover, sent to `/simulate`), "GA (department settings)" is the selected `dept` variant.
+"Basic rule" is `rule_z_fixed` (`/optimise` method `baseline`), "tuned rule" is `tuned_shared` (`/optimise` method `tuned_shared`, its saved per-week z and cover from `results/tuned_shared_params.csv`), "GA (department settings)" is the selected `dept` variant.
 
 | Today's order | Plan a week | Results |
 |---|---|---|
@@ -108,7 +108,7 @@ Tests (from the project root): `python -m pytest tests -q`
 
 Valid `window_start` values: 2016-04-25, 2016-05-02, 2016-05-09, 2016-05-16. Stores: CA_1, TX_1, WI_1. `/order` dates: 2016-04-25 to 2016-05-22.
 
-`/optimise` uses the saved best parameters by default (fast, under 1 s). Passing `n_generations` (policy_ga, about 2 s per generation) or `budget_ratio` re-runs the search; a re-run is serialised by a lock because the GA uses global RNG state. `method` is `policy_ga`, `baseline` or `hill_climber` (cached results from the experiments; otherwise run live with a small budget). `gene_sharing` (`series` 60 genes, `item` 20, `dept` 6, `store` 6) selects the GA chromosome structure; omitted = the final variant chosen in `results/experiments_report.md`.
+`/optimise` uses the saved best parameters by default (fast, under 1 s). Passing `n_generations` (policy_ga, about 2 s per generation) or `budget_ratio` re-runs the search; a re-run is serialised by a lock because the GA uses global RNG state. `method` is `policy_ga`, `baseline` (the basic rule, `rule_z_fixed`: z tuned on week 1, cover 2 days), `tuned_shared` (the tuned rule: one z and cover per week, read from `results/tuned_shared_params.csv`; `budget_ratio` 1.2 uses that setting's row, other ratios return 422) or `hill_climber` (cached results from the experiments; otherwise run live with a small budget). `gene_sharing` (`series` 60 genes, `item` 20, `dept` 6, `store` 6) selects the GA chromosome structure; omitted = the final variant chosen in `results/experiments_report.md`.
 
 ### Example calls
 
