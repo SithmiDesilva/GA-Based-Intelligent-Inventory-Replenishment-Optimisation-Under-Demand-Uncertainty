@@ -53,10 +53,11 @@ src/inventory_sim.py     vectorised simulator and cost table
 src/baseline.py          (s,S) policy simulation, rule_z_fixed, tuned_shared
 src/ga.py                DEAP policy GA (gene_sharing, shrinkage), open-loop GA
 src/experiments.py       experiment pipeline, statistics, report
-api/                     FastAPI service            tests/  pytest suite
+api/                     FastAPI service and dashboard (api/static)   tests/  pytest suite
 notebooks/               exploration and stage notebooks
 results/                 generated tables, figures, report
 docs/diagrams/           Mermaid sources, PNG/SVG, captions
+docs/screenshots/        dashboard screenshots
 report/                  (empty; coursework report is written separately)
 ```
 
@@ -64,13 +65,31 @@ report/                  (empty; coursework report is written separately)
 
 A FastAPI service wraps the existing modules (forecast, simulator, (s,S) baseline, policy GA). No new modelling.
 
+Open http://127.0.0.1:8000 for the dashboard, /docs for the raw API.
+
 ### Run
 
 ```bash
 pip install -r requirements.txt
 uvicorn api.main:app            # add --reload for development
-# interactive docs: http://127.0.0.1:8000/docs   (OpenAPI JSON: /openapi.json)
+# dashboard: http://127.0.0.1:8000   raw API: http://127.0.0.1:8000/docs   (OpenAPI JSON: /openapi.json)
 ```
+
+### Dashboard
+
+A single page for non-technical viewers (`api/static/index.html`, `app.js`, `pastel.css`; plain HTML and JavaScript, Chart.js from cdn.jsdelivr.net, so the charts need an internet connection; every chart also has a table view). It only calls the endpoints below.
+
+| Tab | For | What it shows |
+|---|---|---|
+| Today's order | store manager | store and date, stock on hand per item (prefilled with the week's opening stock), cases and units to order (`POST /order`); out-of-stock rows highlighted |
+| Plan a week | planner | expected weekly cost with its 5-95% range, fill rate and cost vs the basic rule, cost breakdown and the per-product policy, for the GA (department settings), the tuned rule or the basic rule (`POST /optimise`, `POST /simulate`) |
+| Results | evaluation | real-demand cost by method and week, genes vs cost, joint replenishment and tight budget, headline comparisons (`GET /results/summary`) |
+
+"Basic rule" is `rule_z_fixed`, "tuned rule" is `tuned_shared` (its saved per-week z and cover, sent to `/simulate`), "GA (department settings)" is the selected `dept` variant.
+
+| Today's order | Plan a week | Results |
+|---|---|---|
+| ![Today's order](docs/screenshots/dashboard_order.png) | ![Plan a week](docs/screenshots/dashboard_plan.png) | ![Results](docs/screenshots/dashboard_results.png) |
 
 Tests (from the project root): `python -m pytest tests -q`
 
@@ -84,6 +103,8 @@ Tests (from the project root): `python -m pytest tests -q`
 | POST | `/optimise` | policy parameters, day-1 order, expected cost (mean, 5/95%), breakdown, fill rate, runtime |
 | POST | `/simulate` | evaluate a saved method or explicit `z`/`cover` on the 1000 evaluation scenarios and on actual demand |
 | POST | `/order` | today's orders for one store given on-hand stock (store-manager endpoint) |
+| GET | `/results/summary` | the saved evaluation tables from `results/` as JSON (read-only; computes nothing) |
+| GET | `/` | the dashboard page |
 
 Valid `window_start` values: 2016-04-25, 2016-05-02, 2016-05-09, 2016-05-16. Stores: CA_1, TX_1, WI_1. `/order` dates: 2016-04-25 to 2016-05-22.
 

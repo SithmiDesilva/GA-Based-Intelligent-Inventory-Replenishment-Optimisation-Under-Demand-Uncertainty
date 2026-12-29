@@ -1,6 +1,7 @@
 """FastAPI service for the GA-based inventory replenishment project.
 
-Run:  uvicorn api.main:app --reload     (docs at http://127.0.0.1:8000/docs)
+Run:  uvicorn api.main:app --reload
+      dashboard at http://127.0.0.1:8000, raw API docs at /docs
 
 No new modelling: every endpoint calls the existing modules in `src/`
 (simulator, (s,S) baseline, policy GA, experiments helpers) and the saved
@@ -22,7 +23,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +52,9 @@ Forecast demand, optimise (s,S) replenishment with a genetic algorithm and place
 * `POST /optimise` - GA / baseline / hill-climber policy, day-1 order and expected cost
 * `POST /simulate` - evaluate a policy on 1000 scenarios and actual demand
 * `POST /order` - today's orders for one store
+* `GET /results/summary` - the saved evaluation tables (read-only)
+
+A dashboard for non-technical users is served at `/`.
 """
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -65,7 +69,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.get("/docs", include_in_schema=False)
 def custom_docs():
     return get_swagger_ui_html(
-        openapi_url=app.openapi_url, title="GA Inventory API",
+        openapi_url=app.openapi_url or "/openapi.json", title="GA Inventory API",
         swagger_css_url="/static/pastel.css",
         swagger_favicon_url="/static/favicon.svg",
         swagger_ui_parameters={"docExpansion": "none",
@@ -76,7 +80,8 @@ def custom_docs():
 
 @app.get("/", include_in_schema=False)
 def root():
-    return RedirectResponse("/docs")
+    """Dashboard for non-technical users (static page calling this API)."""
+    return FileResponse(STATIC / "index.html", media_type="text/html")
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -295,10 +300,13 @@ def health():
 def list_series():
     """The 30 series (10 items x 3 stores) in model order."""
     ctx = _ctx(1)
-    ct = _cost_table().set_index(["item_id", "store_id"])
+    ct = _cost_table()
+    info: dict[tuple[str, str], dict] = {
+        (str(row["item_id"]), str(row["store_id"])): row
+        for row in ct.to_dict(orient="records")}
     out = []
     for item, store in _series(ctx):
-        r = ct.loc[(item, store)]
+        r = info[(item, store)]
         out.append(S.SeriesInfo(item_id=item, store_id=store,
                                 dept_id=str(r["dept_id"]),
                                 shelf_life_days=int(r["shelf_life"]),
@@ -363,13 +371,16 @@ def simulate(req: S.SimulateRequest):
     demand of the window. Give `method` (saved policy) or explicit `params`."""
     w = _window(req.window_start)
     ctx = _ctx(w)
+    label: str
     if req.params is not None:
         x = np.concatenate([_vec(req.params.z, ctx, "z"),
                             _vec(req.params.cover, ctx, "cover")])
         label = "custom params"
-    else:
+    elif req.method is not None:
         x, ctx, _ = _genes(w, req.method, req.seed, None, None)
         label = req.method
+    else:  # unreachable: SimulateRequest requires exactly one of the two
+        raise HTTPException(422, "give exactly one of 'method' or 'params'")
     ev = ga.policy_run(ctx, x, ctx.ev)
     ac = ga.policy_run(ctx, x, ctx.actual[None])
     return S.SimulateResponse(
@@ -426,3 +437,57 @@ def order(req: S.OrderRequest):
         daily_budget=float(ctx.limits.daily_budget[m]),
         capacity_units=float(ctx.limits.capacity_units[m]),
         capacity_room_units=float(ctx.limits.capacity_units[m] - total_stock))
+
+
+# --------------------------------------------------------- saved results
+_SUMMARY_FILES = {
+    "actual_cost_by_window": "actual_cost_by_window.csv",
+    "genes_vs_cost": "bias_variance_genes.csv",
+    "joint_replenishment": "joint_replenishment.csv",
+    "headline_stats": "stats_tests.csv",
+    "tuned_rule_params": "tuned_shared_params.csv",
+    "variant_selection": "ga_variant_selection.csv",
+}
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    """DataFrame -> JSON-safe records (NaN -> null)."""
+    df = df.astype(object).where(df.notna(), None)
+    return df.to_dict(orient="records")
+
+
+@app.get("/results/summary", tags=["results"])
+def results_summary():
+    """The already-generated evaluation tables in `results/` as JSON
+    (read-only; nothing is computed or re-run): actual-demand cost per
+    window and method, genes vs cost, joint replenishment, the paired
+    actual-demand tests, tuned_shared's (z, cover) per window and the GA
+    variant selection."""
+    missing = [f for f in _SUMMARY_FILES.values()
+               if not (RESULTS / f).exists()]
+    if missing:
+        raise HTTPException(
+            503, f"Results are not generated yet (missing {missing}). Run "
+                 f"`python -m src.experiments --stage analyse`.")
+    t = {k: pd.read_csv(RESULTS / f) for k, f in _SUMMARY_FILES.items()}
+    st = t["headline_stats"]
+    st = st[st["test"].astype(str).str.startswith("actual_demand")]
+    keep = ["test", "setting", "comparison", "n_pairs", "total_cost_a",
+            "total_cost_b", "improvement_pct", "ci95_low_pct",
+            "ci95_high_pct", "wilcoxon_p", "store_window_pairs",
+            "store_windows_a_cheaper", "wilcoxon_p_store_windows",
+            "window_totals_a_cheaper", "wilcoxon_p_window_totals"]
+    sel = t["variant_selection"]
+    final = sel.loc[sel["selected"].astype(bool), "variant"]
+    return {
+        "final_variant": str(final.iloc[0]) if len(final) else None,
+        "weeks": [{"week": w, "start": d}
+                  for d, w in sorted(_windows().items(), key=lambda kv: kv[1])],
+        "actual_cost_by_window": _records(t["actual_cost_by_window"]),
+        "genes_vs_cost": _records(t["genes_vs_cost"]),
+        "joint_replenishment": _records(t["joint_replenishment"]),
+        "headline_stats": _records(st[[c for c in keep if c in st.columns]]),
+        "tuned_rule_params": _records(t["tuned_rule_params"]),
+        "variant_selection": _records(sel),
+        "source_files": sorted(_SUMMARY_FILES.values()),
+    }
