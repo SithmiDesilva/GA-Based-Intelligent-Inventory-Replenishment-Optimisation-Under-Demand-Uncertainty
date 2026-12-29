@@ -11,7 +11,14 @@ from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Method = Literal["policy_ga", "baseline", "hill_climber"]
+Method = Literal["policy_ga", "baseline", "tuned_shared", "hill_climber"]
+METHOD_HELP = (
+    "policy_ga: the GA policy (saved best parameters unless a re-run is "
+    "requested). baseline: the basic rule (rule_z_fixed: one z tuned on "
+    "week 1, cover 2 days, for every series). tuned_shared: the tuned rule "
+    "(one z and cover per week, saved in results/tuned_shared_params.csv; "
+    "budget_ratio 1.2 uses that setting's row, n_generations is ignored). "
+    "hill_climber: the saved hill-climber run.")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -38,7 +45,7 @@ class ForecastRequest(_Req):
 
 class OptimiseRequest(_Req):
     window_start: str = Field(..., examples=["2016-04-25"])
-    method: Method = "policy_ga"
+    method: Method = Field("policy_ga", description=METHOD_HELP)
     seed: int = Field(1, ge=0, le=10_000)
     gene_sharing: Optional[Literal["series", "item", "dept", "store"]] = Field(
         None, description="policy_ga: chromosome structure (60 / 20 / 6 / 6 "
@@ -86,7 +93,7 @@ class PolicyParams(_Req):
 
 class SimulateRequest(_Req):
     window_start: str = Field(..., examples=["2016-04-25"])
-    method: Optional[Method] = None
+    method: Optional[Method] = Field(None, description=METHOD_HELP)
     params: Optional[PolicyParams] = None
     seed: int = Field(1, ge=0, le=10_000)
 
