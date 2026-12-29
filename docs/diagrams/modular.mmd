@@ -1,0 +1,44 @@
+flowchart TB
+  classDef mod fill:#CFE3F7,stroke:#5B8DB8,color:#3A3A44,stroke-width:1.5px,text-align:left
+  classDef ml fill:#D4EFDF,stroke:#5FA37E,color:#3A3A44,stroke-width:1.5px
+  classDef opt fill:#E6DDF5,stroke:#8C7AB8,color:#3A3A44,stroke-width:1.5px
+  classDef ev fill:#F8DCCF,stroke:#C97B5D,color:#3A3A44,stroke-width:1.5px
+  classDef file fill:#FFFFFF,stroke:#8A8A99,color:#3A3A44,stroke-width:1.2px
+  classDef cfg fill:#FAF8F5,stroke:#8A8A99,color:#3A3A44,stroke-width:1.5px
+
+  CFG>"config.yaml<br/>read by every module<br/>(every option is a flag)"]:::cfg
+
+  subgraph R1["1. data and forecaster"]
+    direction LR
+    PRE["<b>preprocessing.py</b><br/>IN: raw M5 CSVs (data/raw)<br/>OUT: features.parquet,<br/>selected_series.json"]:::mod
+    FC["<b>forecast.py</b><br/>IN: features.parquet<br/>OUT: test_forecasts.parquet,<br/>residual_pool.parquet (CV + val)"]:::ml
+    PRE --> FC
+  end
+  subgraph R2["2. scenarios and simulator"]
+    direction LR
+    SC["<b>scenarios.py</b><br/>IN: residual_pool.parquet,<br/>test_forecasts.parquet<br/>OUT: scenarios/disjoint/window_k.npz<br/>(opt 200 from CV folds,<br/>eval 1000 from val), overlap table"]:::ml
+    SIM["<b>inventory_sim.py</b><br/>IN: orders [S,N,T], scenarios,<br/>cost_table, store_limits<br/>OUT: fixed, holding, stockout,<br/>spoilage, fill rate"]:::opt
+    SC -->|"window_k.npz"| SIM
+  end
+  subgraph R3["3. policies"]
+    direction LR
+    BL["<b>baseline.py</b><br/>IN: forecasts, scenarios, (z, cover)<br/>OUT: rule_z_fixed and<br/>tuned_shared policies, costs"]:::opt
+    GA["<b>ga.py</b><br/>IN: config + simulator<br/>(gene_sharing, shrinkage)<br/>OUT: best policy (60 per-series<br/>params), convergence"]:::opt
+    BL -->|"imports"| GA
+  end
+  subgraph R4["4. experiments and service"]
+    direction LR
+    EX["<b>experiments.py</b><br/>IN: GA, baselines, hill, SPSA, Powell<br/>OUT: actual_cost_by_window.csv,<br/>stats_tests.csv, report, figures"]:::ev
+    API["<b>api/main.py</b><br/>IN: request (window, on_hand,<br/>method, gene_sharing)<br/>OUT: policy, day-1 order cases"]:::mod
+    EX -->|"saved params,<br/>make_ctx()"| API
+  end
+  CFG --> R1
+  R1 ==>|"features, forecasts,<br/>residuals"| R2
+  R2 ==>|"simulate(),<br/>SimCosts"| R3
+  R3 ==>|"policies,<br/>ga_policy_params_*.csv"| R4
+
+  linkStyle 0,1,2,3,5,6,7 stroke:#8A8A99,stroke-width:1.5px
+  style R1 fill:#F7FAFD,stroke:#5B8DB8
+  style R2 fill:#F4FAF6,stroke:#5FA37E
+  style R3 fill:#F8F5FC,stroke:#8C7AB8
+  style R4 fill:#FDF6F2,stroke:#C97B5D

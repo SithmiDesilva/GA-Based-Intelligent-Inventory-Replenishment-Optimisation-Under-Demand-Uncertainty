@@ -1,0 +1,13 @@
+window,store,opt_distinct_blocks,eval_distinct_blocks,identical_block_pct,shared_day_pct,split
+1,CA_1,60,22,0.0,0.0,disjoint
+1,TX_1,62,22,0.0,0.0,disjoint
+1,WI_1,60,22,0.0,0.0,disjoint
+2,CA_1,65,22,0.0,0.0,disjoint
+2,TX_1,64,22,0.0,0.0,disjoint
+2,WI_1,63,22,0.0,0.0,disjoint
+3,CA_1,60,22,0.0,0.0,disjoint
+3,TX_1,64,22,0.0,0.0,disjoint
+3,WI_1,63,22,0.0,0.0,disjoint
+4,CA_1,61,22,0.0,0.0,disjoint
+4,TX_1,65,22,0.0,0.0,disjoint
+4,WI_1,64,22,0.0,0.0,disjoint

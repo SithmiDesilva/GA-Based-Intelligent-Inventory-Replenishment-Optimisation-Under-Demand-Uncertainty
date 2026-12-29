@@ -1,0 +1,54 @@
+baseline z = 1.28; penalty = 20.860 per unit over capacity; gene bounds 3..34
+
+=== 6a. smoke test: pop 50, 50 generations, seed 1 ===
+  gen   1 best   2397.31 mean   5475.46  1.32s/gen
+  gen  10 best    474.93 mean    572.70  1.14s/gen
+  gen  20 best    429.53 mean    473.94  1.11s/gen
+  gen  30 best    419.32 mean    424.83  1.10s/gen
+  gen  40 best    409.90 mean    414.44  1.03s/gen
+  gen  50 best    403.57 mean    405.38  1.14s/gen
+smoke: 50 gens in 55.2s, 1.07s/gen (median 1.07s), 2129 evals; best 403.57 (seeded best 2397.31)
+
+=== 6b/6c. 5 seeds + parameter study (parallel) ===
+all runs done in 1029s
+
+5-seed results (fitness on the 200 opt scenarios):
+ seed  best_fitness  eval_cost  eval_fill_rate  gens  evals     secs
+    1       384.240    384.908           0.930   200  16617 1006.022
+    2       368.925    367.569           0.928   200  16614 1025.605
+    3       382.515    381.664           0.924   191  15684  992.670
+    4       381.330    383.424           0.922   175  14520  906.535
+    5       380.052    381.699           0.929   200  16523  994.573
+best fitness mean 379.41 +/- 6.06 (std over seeds); eval cost mean 379.85 +/- 7.00
+
+Parameter study (one factor at a time, seeds [1, 2]):
+                       variant  fitness_seed1  fitness_seed2  fitness_mean  eval_cost_mean  eval_fill_mean  gens_mean  evals_mean  secs_mean
+default (pop100, k=1, uniform)         384.24         368.93        376.58          376.24            0.93      200.0     16615.5    1015.81
+                         pop50         375.86         393.82        384.84          384.61            0.92      200.0      8123.0     549.07
+                          mut3         383.40         370.44        376.92          376.79            0.93      200.0     16539.5    1009.37
+                      twopoint         392.71         380.83        386.77          387.41            0.93      200.0     16550.5     993.75
+
+=== 7. GA (best seed 2) vs tuned baseline (z=1.28), window 1 ===
+                     GA_eval  baseline_eval  GA_actual  baseline_actual
+total                367.569        187.629    266.101          152.548
+fixed                142.000        136.617    142.000          131.000
+holding                3.554          3.661      4.547            3.904
+stockout             192.557         17.442     61.090            5.380
+spoilage              29.458         29.909     58.464           12.264
+purchase_spend      3996.048       4270.318   3996.048         3859.884
+fill_rate              0.928          0.993      0.968            0.996
+lost_units           241.241         23.274     95.000           11.000
+spoiled_units         19.110         19.144     36.000            7.000
+budget_violation       0.000          0.000      0.000            0.000
+capacity_violation     0.631          0.000     10.000            0.000
+
+=== 8. checks ===
+PASS  1 repair gives budget-feasible plans (1000 random individuals)  [max overspend 0.00e+00]
+PASS  2 fitness of the forecast plan == simulate() directly  [14922.2519]
+PASS  3 best fitness never worsens across generations (all seeds)
+PASS  4 same seed -> identical run
+PASS  5 GA best <= best seeded individual (all seeds)  [seed 1: 384.2 <= 2397.3, seed 2: 368.9 <= 2052.1, seed 3: 382.5 <= 2397.3, seed 4: 381.3 <= 2397.3, seed 5: 380.1 <= 2397.3]
+      best seed 2: opt cost 366.63 (fitness 368.93), eval cost 367.57 (fitness 380.73); gap +3.20%
+PASS  6 eval fitness within 5% of opt fitness  [+3.20%]
+
+6/6 GA checks passed

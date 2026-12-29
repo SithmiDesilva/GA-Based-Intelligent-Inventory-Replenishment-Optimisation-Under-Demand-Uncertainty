@@ -1,24 +1,18 @@
-"""Stage 7 - experiments and statistical evaluation.
+"""Revised experiments (Tasks 2-9): independent scenarios, fair baselines,
+gene sharing, joint replenishment.
 
-    python -m src.experiments --stage stats      # 1. significance tests (fast)
-    python -m src.experiments --stage compute    # 2-4. long runs, cached
-    python -m src.experiments --stage analyse    # tables + figures + report
+    python -m src.experiments --stage main       # baselines + GA variants + hill/SPSA/Powell, all windows
+    python -m src.experiments --stage joint      # per_store_delivery and daily_budget_ratio 1.2 (final GA variant)
+    python -m src.experiments --stage analyse    # tables, tests, figures
+    python -m src.experiments --stage report     # results/experiments_report.md
     python -m src.experiments --stage all
 
-Nothing here changes a model or the simulator. Saved runs are reused:
-results/ga_policy_runs.pkl (policy GA, open-loop GA), baseline csv files.
-Long runs are cached in results/experiments_cache.pkl (re-running skips
-finished jobs).
-
-Experiments
-  1. stats_tests.csv        paired tests on the 1000 eval scenarios, 4 windows,
-                            + 5-seed summary on window 1
-  2. method_comparison.csv  GA vs random search, (1+1) hill climber, shared
-                            (z, cover) grid search: same 60-gene encoding, same
-                            200 opt scenarios, same number of evaluations
-  3. sensitivity.csv        cost assumptions, one factor at a time
-  4. uncertainty.csv        residual scale 0.5 / 1.0 / 1.5
-  5. final_summary.csv, figures/, experiments_report.md
+Rules: nothing is tuned on ACTUAL demand (it is used only to score the final
+policies); opt scenarios are the only ones used for fitting and grid search;
+the final GA variant is chosen from opt / eval scenario cost (see
+`select_final_variant`). Long runs are cached in results/experiments_cache.pkl
+(re-running skips finished jobs). The old (shared-split) experiments are in
+src/experiments_legacy.py.
 """
 
 import argparse
@@ -42,59 +36,69 @@ RESULTS = ROOT / "results"
 FIG = RESULTS / "figures"
 CACHE = RESULTS / "experiments_cache.pkl"
 TEST_FC = ROOT / "data" / "processed" / "test_forecasts.parquet"
-RUNS_PKL = RESULTS / "ga_policy_runs.pkl"
+WINDOWS = (1, 2, 3, 4)
+BUDGET = int(ga.load_policy_config()["max_evals"])
 
-METHOD_LABEL = {"baseline": "Baseline (s,S)", "openloop_GA": "Open-loop GA",
-                "policy_GA": "Policy GA"}
-SENS_LEVELS = {"goodwill_ratio": [0.0, 0.2, 0.5],
-               "unit_cost_ratio": [0.6, 0.7, 0.8],
-               "order_fixed_cost": [0.5, 1.0, 2.0],
-               "daily_budget_ratio": [1.2, 1.5, 2.0]}
-SENS_DEFAULT = {"goodwill_ratio": 0.2, "unit_cost_ratio": 0.7,
-                "order_fixed_cost": 1.0, "daily_budget_ratio": 1.5}
-UNC_SCALES = [0.5, 1.0, 1.5]
+#: GA variants: name -> ga_policy overrides
+GA_VARIANTS = {
+    "series": {"gene_sharing": "series", "shrinkage_lambda": 0.0},
+    "item": {"gene_sharing": "item", "shrinkage_lambda": 0.0},
+    "dept": {"gene_sharing": "dept", "shrinkage_lambda": 0.0},
+    "store": {"gene_sharing": "store", "shrinkage_lambda": 0.0},
+    "series_lam0.5": {"gene_sharing": "series", "shrinkage_lambda": 0.5},
+    "series_lam2": {"gene_sharing": "series", "shrinkage_lambda": 2.0},
+    # extra experiment (added after the main run was specified): dept genes,
+    # population seeded with the window's tuned_shared (z, cover) and
+    # shrinkage (lambda 2, the largest value of the Task-4 grid) towards it
+    "dept_seeded": {"gene_sharing": "dept", "shrinkage_lambda": 2.0,
+                    "seed_from": "tuned_shared",
+                    "shrink_target": "tuned_shared"}}
+MAIN_VARIANTS = ("series", "item", "dept", "store", "series_lam0.5",
+                 "series_lam2")
+EXTRA_VARIANTS = ("dept_seeded",)
+N_GENES = {"series": 60, "item": 20, "dept": 6, "store": 6,
+           "series_lam0.5": 60, "series_lam2": 60, "dept_seeded": 6}
+SETTINGS = {"main": {},
+            "store_delivery": {"cost": {"fixed_cost_mode":
+                                        "per_store_delivery"}},
+            "budget1.2": {"cost": {"daily_budget_ratio": 1.2}}}
+JOINT_WINDOWS = WINDOWS
+LABEL = {"rule_z_fixed": "rule_z_fixed (baseline)",
+         "tuned_shared": "tuned_shared (baseline)", "hill": "hill climber",
+         "spsa": "SPSA", "powell": "Powell"}
+
+
+def ga_seeds(window: int) -> list[int]:
+    cfg = ga.load_policy_config()
+    return list(cfg["seeds"] if window == 1 else cfg["other_window_seeds"])
 
 
 # ============================================================ shared helpers
-def load_runs() -> tuple[dict, dict]:
-    """(policy runs {(window, seed): run}, open-loop runs {window: run})."""
-    with open(RUNS_PKL, "rb") as f:
-        d = pickle.load(f)
-    return d["pruns"], d["open_loop"]
-
-
-def best_policy_x(pruns: dict, window: int) -> tuple[int, np.ndarray]:
-    runs = {s: r for (w, s), r in pruns.items() if w == window}
-    s = min(runs, key=lambda k: runs[k]["best_fitness"])
-    return s, runs[s]["best_x"]
-
-
-def open_loop_plan(open_loop: dict, window: int) -> np.ndarray:
-    return np.load(ga.BEST_PLAN_PATH) if window == 1 \
-        else open_loop[window]["best_plan"]
-
-
 def scaled_scenarios(window: int, k: float):
-    """Scenario sets with the residuals scaled by k (same seeds/method).
+    """Scenario sets with the residuals scaled by k (same seeds / split).
 
-    Returns (opt [200,N,T], eval [1000,N,T], sigma [N]) where sigma is the
-    std of the scaled residuals (the policy 'knows' the uncertainty level).
-    """
-    z = np.load(sim.SCENARIO_DIR / f"window_{window}.npz", allow_pickle=True)
+    Returns (opt [200,N,T], eval [1000,N,T], sigma [N]); sigma is the std of
+    the scaled OPT-source residuals (what the policy 'knows')."""
+    z = np.load(sim.scenario_dir() / f"window_{window}.npz",
+                allow_pickle=True)
     series = [tuple(x.split("|")) for x in z["series"]]
-    test_fc = pd.read_parquet(TEST_FC)
-    win = scn.planning_windows(test_fc, 4, 7)[window - 1]
+    win = scn.planning_windows(pd.read_parquet(TEST_FC), 4, 7)[window - 1]
     pool = pd.read_parquet(bl.RESIDUAL_PATH)
     pool["residual"] = pool["residual"] * k
-    opt = scn.generate_scenarios(win, pool, 200, int(z["seed_opt"]))
-    ev = scn.generate_scenarios(win, pool, 1000, int(z["seed_eval"]))
-    sd = pool.groupby([pool["item_id"].astype(str),
-                       pool["store_id"].astype(str)])["residual"].std()
+    cfg = scn.load_config()
+    opt = scn.generate_scenarios(win, pool, 200, int(z["seed_opt"]),
+                                 sources=scn.pool_sources("opt", cfg=cfg))
+    ev = scn.generate_scenarios(win, pool, 1000, int(z["seed_eval"]),
+                                sources=scn.pool_sources("eval", cfg=cfg))
+    src = scn.pool_sources("opt", cfg=cfg)
+    sp = pool if src is None else pool[pool["source"].astype(str).isin(src)]
+    sd = sp.groupby([sp["item_id"].astype(str),
+                     sp["store_id"].astype(str)])["residual"].std()
     return opt.astype(float), ev.astype(float), sd.loc[series].to_numpy(float)
 
 
 def tune_baseline_z(ctx: ga.GAContext) -> tuple[float, dict]:
-    """z of the (s,S) baseline with the lowest cost on the opt scenarios."""
+    """z of rule_z_fixed: lowest opt-scenario cost over the config z grid."""
     grid = bl.load_baseline_config()["z_grid"]
     costs = {z: bl.simulate_policy(ctx.forecast, ctx.opt, ctx.init, ctx.costs,
                                    ctx.limits, z, ctx.sigma)["mean_total_cost"]
@@ -103,51 +107,140 @@ def tune_baseline_z(ctx: ga.GAContext) -> tuple[float, dict]:
     return float(z), costs
 
 
-def make_ctx(spec: dict | None = None) -> ga.GAContext:
-    """GAContext for window `spec['window']` with optional cost overrides
-    (`spec['cost']`: keys of the config costs block) and residual scale
-    (`spec['resid_scale']`); the baseline z is re-tuned on its opt set."""
-    spec = spec or {}
-    ctx = ga.GAContext(spec.get("window", 1))
-    series = [tuple(x.split("|")) for x in ctx.win["series"]]
-    over = spec.get("cost") or {}
-    if over:
-        cfg = sim.load_cost_config()
-        cfg.update(over)
-        feats = pd.read_parquet(sim.FEATURES_PATH)
-        table = sim.build_cost_table(feats, cfg, feats["date"].max())
-        lim = sim.compute_store_limits(feats, cfg)
-        ctx.costs, ctx.limits = sim.build_sim_inputs(series, table, lim)
+def _build_ctx(spec: dict) -> ga.GAContext:
+    ctx = ga.GAContext(spec.get("window", 1), cost_over=spec.get("cost"),
+                       sim_over=spec.get("sim"))
     k = spec.get("resid_scale", 1.0)
     if k != 1.0:
         ctx.opt, ctx.ev, ctx.sigma = scaled_scenarios(ctx.window, k)
-    ctx.baseline_z = tune_baseline_z(ctx)[0]
     return ctx
 
 
-def summarize(ctx: ga.GAContext, x: np.ndarray) -> dict[str, float]:
-    o = ga.policy_run(ctx, x, ctx.opt)
-    e = ga.policy_run(ctx, x, ctx.ev)
-    return {"opt_cost": o["mean_total_cost"], "eval_cost": e["mean_total_cost"],
-            "eval_fill": e["fill_rate"],
-            "eval_purchase_spend": e["purchase_spend"]}
+def make_ctx(spec: dict | None = None) -> ga.GAContext:
+    """GAContext for window `spec['window']` with optional cost overrides
+    (`spec['cost']`), simulator options (`spec['sim']`) and residual scale
+    (`spec['resid_scale']`).
+
+    `ctx.baseline_z` is the z of baseline 'rule_z_fixed': tuned on WINDOW 1's
+    opt scenarios under the same setting and used for every window."""
+    spec = spec or {}
+    ctx = _build_ctx(spec)
+    ctx1 = ctx if ctx.window == 1 else _build_ctx({**spec, "window": 1})
+    ctx.baseline_z = tune_baseline_z(ctx1)[0]
+    return ctx
 
 
-# ======================================================= 1. significance
+def chain_actual(ctxs: list[ga.GAContext], xs: list[np.ndarray]
+                 ) -> list[dict[str, Any]]:
+    """Run the windows one after another on the ACTUAL demand, carrying the
+    end-of-window stock (with ages) into the next window (sim.chain_windows).
+    Window 1 starts from its normal opening stock."""
+    init, out = None, []
+    for ctx, x in zip(ctxs, xs):
+        r = ga.policy_run(ctx, x, ctx.actual[None].astype(float), init=init)
+        r["series_cost"] = bl.series_costs(r, ctx.costs)[0]
+        init = r["end_buckets"][0]
+        out.append(r)
+    return out
+
+
+def calibrate_store_delivery_cost(window: int = 1) -> dict[str, float]:
+    """costs.store_delivery_cost for fixed_cost_mode 'per_store_delivery':
+    the rule_z_fixed baseline pays the same mean fixed spend as under
+    per_line, F = (mean per_line fixed spend) / (mean store-days with an
+    order), both on the window's opt scenarios."""
+    ctx = make_ctx({"window": window, "cost": {"fixed_cost_mode": "per_line"}})
+    r = ga.policy_run(ctx, ga.baseline_genes(ctx), ctx.opt)
+    spend = r["cost_breakdown"]["fixed"]
+    onehot = np.zeros((ctx.N, len(ctx.limits.capacity_units)))
+    onehot[np.arange(ctx.N), ctx.costs.store_idx] = 1.0
+    events = ((np.einsum("snt,nm->smt", (r["plan"] > 0).astype(float), onehot)
+               > 0).sum((1, 2))).mean()
+    return {"per_line_fixed_spend": spend, "store_delivery_events": events,
+            "store_delivery_cost": spend / events}
+
+
+# ===================================================== statistics (Task 2)
+def series_actual_cost(ctx: ga.GAContext, x: np.ndarray) -> np.ndarray:
+    """Cost of each of the N series on the ACTUAL demand of the window."""
+    r = ga.policy_run(ctx, x, ctx.actual[None].astype(float))
+    return bl.series_costs(r, ctx.costs)[0]
+
+
+def paired_series_tests(costs: dict[str, np.ndarray],
+                        pairs: list[tuple[str, str]], n_boot: int = 10000,
+                        seed: int = 0, stores=None) -> pd.DataFrame:
+    """PRIMARY comparison: paired tests on ACTUAL-demand cost per series.
+
+    costs[method] is [W, N] (windows x series). For each (a, b): Wilcoxon
+    signed-rank over all W*N paired (window, series) costs and per window
+    (n = N); the bootstrap CI resamples SERIES (the same series in every
+    window), not scenarios. Positive improvement = a is cheaper than b.
+
+    Series of the same store share scenario blocks and the same store-level
+    budget / capacity, so the W*N pairs are not fully independent. Two
+    coarser tests are reported next to it: Wilcoxon on the W*3
+    store-window totals (`stores` = store of each series) and on the W
+    window totals (with W = 4 the smallest possible two-sided p is 0.125,
+    so that test can only show the direction)."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for a, b in pairs:
+        ca, cb = np.asarray(costs[a], float), np.asarray(costs[b], float)
+        W, N = ca.shape
+        d = cb - ca
+
+        def wil(v):
+            try:
+                return float(stats.wilcoxon(v, zero_method="wilcox",
+                                            alternative="two-sided").pvalue)
+            except ValueError:
+                return 1.0
+
+        idx = rng.integers(0, N, (n_boot, N))
+        imp = 100 * d[:, idx].sum(axis=(0, 2)) / cb[:, idx].sum(axis=(0, 2))
+        row = {"test": "actual_demand_per_series (primary)",
+               "comparison": f"{a} vs {b}", "n_pairs": W * N,
+               "total_cost_a": ca.sum(), "total_cost_b": cb.sum(),
+               "mean_diff_b_minus_a_per_series_window": d.mean(),
+               "improvement_pct": 100 * d.sum() / cb.sum(),
+               "ci95_low_pct": float(np.percentile(imp, 2.5)),
+               "ci95_high_pct": float(np.percentile(imp, 97.5)),
+               "a_cheaper_series_pct": 100 * float((d > 0).mean()),
+               "wilcoxon_p": wil(d.ravel())}
+        dw = d.sum(1)
+        row["window_totals_a_cheaper"] = f"{int((dw > 0).sum())}/{W}"
+        row["wilcoxon_p_window_totals"] = wil(dw)
+        if stores is not None:
+            st = np.asarray(stores)
+            dsw = np.array([d[:, st == u].sum(1) for u in np.unique(st)]
+                           ).ravel()
+            row["store_window_pairs"] = len(dsw)
+            row["store_windows_a_cheaper"] = int((dsw > 0).sum())
+            row["wilcoxon_p_store_windows"] = wil(dsw)
+        for w in range(W):
+            row[f"diff_b_minus_a_window{w + 1}"] = float(dw[w])
+            row[f"p_window{w + 1}"] = wil(d[w])
+            row[f"improvement_pct_window{w + 1}"] = (100 * d[w].sum()
+                                                     / cb[w].sum())
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
                rng: np.random.Generator) -> dict[str, Any]:
-    """Compare per-scenario costs a (candidate) vs b (reference); positive
-    difference = a is cheaper."""
+    """In-sample scenario cost: per-scenario costs a (candidate) vs b
+    (reference); positive difference = a is cheaper. SECONDARY result."""
     d = b - a
-    idx = rng.integers(0, len(d), (10000, len(d)))
-    boot = d[idx].mean(1)
+    boot = d[rng.integers(0, len(d), (10000, len(d)))].mean(1)
     try:
         w = stats.wilcoxon(d, zero_method="wilcox", alternative="two-sided")
         stat, p = float(w.statistic), float(w.pvalue)
     except ValueError:
         stat, p = np.nan, 1.0
-    return {"test": "paired_scenarios", "window": window, "comparison": name,
-            "n": len(d), "mean_cost_a": a.mean(), "mean_cost_b": b.mean(),
+    return {"test": "in-sample scenario cost (eval scenarios)",
+            "window": window, "comparison": name, "n": len(d),
+            "mean_cost_a": a.mean(), "mean_cost_b": b.mean(),
             "mean_diff_b_minus_a": d.mean(),
             "ci95_low": np.percentile(boot, 2.5),
             "ci95_high": np.percentile(boot, 97.5),
@@ -157,824 +250,14 @@ def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
             "wilcoxon_stat": stat, "wilcoxon_p": p}
 
 
-def run_stats() -> pd.DataFrame:
-    """Experiment 1: paired tests (4 windows) + seed summary (window 1)."""
-    pruns, open_loop = load_runs()
-    rng = np.random.default_rng(0)
-    rows = []
-    for w in (1, 2, 3, 4):
-        ctx = ga.GAContext(w)
-        s, x = best_policy_x(pruns, w)
-        pol = ga.policy_run(ctx, x, ctx.ev)["per_scenario_cost"]
-        base = ga.policy_run(ctx, ga.baseline_genes(ctx),
-                             ctx.ev)["per_scenario_cost"]
-        ol = sim.simulate(open_loop_plan(open_loop, w), ctx.ev, ctx.init,
-                          ctx.costs, ctx.limits)["per_scenario_cost"]
-        rows += [paired_row(w, "policy_GA vs baseline", pol, base, rng),
-                 paired_row(w, "policy_GA vs open-loop_GA", pol, ol, rng),
-                 paired_row(w, "baseline vs open-loop_GA", base, ol, rng)]
-        rows[-3]["policy_seed"] = s
-    ctx = ga.GAContext(1)
-    base_eval = ga.policy_run(ctx, ga.baseline_genes(ctx),
-                              ctx.ev)["mean_total_cost"]
-    imp = []
-    for sd in sorted(s for (w, s) in pruns if w == 1):
-        e = ga.policy_run(ctx, pruns[(1, sd)]["best_x"],
-                          ctx.ev)["mean_total_cost"]
-        imp.append(100 * (base_eval - e) / base_eval)
-    imp = np.array(imp)
-    half = stats.t.ppf(0.975, len(imp) - 1) * imp.std(ddof=1) / np.sqrt(len(imp))
-    rows.append({"test": "across_seeds", "window": 1,
-                 "comparison": "policy_GA vs baseline (improvement % of eval "
-                               "cost per seed)",
-                 "n": len(imp), "improvement_pct": imp.mean(),
-                 "seed_std": imp.std(ddof=1),
-                 "ci95_low": imp.mean() - half, "ci95_high": imp.mean() + half,
-                 "a_wins_pct": 100 * (imp > 0).mean(),
-                 "seed_values": ";".join(f"{v:.2f}" for v in imp)})
-    out = pd.DataFrame(rows)
-    out.to_csv(RESULTS / "stats_tests.csv", index=False)
-    return out
-
-
-# ================================================= 2-4. long computations
-def _curve_threshold(x: np.ndarray, y: np.ndarray, thr: float) -> float:
-    hit = np.where(y <= thr + 1e-12)[0]
-    return float(x[hit[0]]) if len(hit) else np.nan
-
-
-def _search_job(spec: dict) -> dict[str, Any]:
-    """One worker job: kind in ga | random | hill_base | hill_rand | grid."""
-    ctx = make_ctx(spec.get("ctx"))
-    kind, seed, budget = spec["kind"], spec.get("seed", 0), spec.get("budget", 0)
-    N = ctx.N
-    low = np.array([0.0] * N + [1.0] * N)
-    up = np.array([3.0] * N + [3.0] * N)
-    t0 = time.perf_counter()
-
-    def fit(x):
-        return ga.policy_run(ctx, x, ctx.opt)["mean_total_cost"]
-
-    base_x = ga.baseline_genes(ctx)
-    base_opt = fit(base_x)
-    if kind == "ga":
-        r = ga.run_policy_ga(1, seed, ctx=ctx)
-        h = r["history"]
-        cx = 60 + 58 * h["gen"].to_numpy()          # evaluations after gen g
-        cy = h["best"].to_numpy()
-        best_x, n_evals = r["best_x"], r["n_evals"]
-    else:
-        rng = np.random.default_rng(seed)
-        cy = np.empty(budget)
-        if kind == "grid":
-            n = int(np.floor(np.sqrt(budget)))
-            pts = [np.concatenate([np.full(N, zz), np.full(N, cc)])
-                   for zz in np.linspace(0, 3, n) for cc in np.linspace(1, 3, n)]
-            budget = len(pts)
-            cy = np.empty(budget)
-            best, best_x = np.inf, None
-            for i, x in enumerate(pts):
-                f = fit(x)
-                if f < best:
-                    best, best_x = f, x
-                cy[i] = best
-        elif kind == "random":
-            best, best_x = np.inf, None
-            for i in range(budget):
-                x = rng.uniform(low, up)
-                f = fit(x)
-                if f < best:
-                    best, best_x = f, x
-                cy[i] = best
-        else:                                         # (1+1) hill climber
-            x = base_x.copy() if kind == "hill_base" else rng.uniform(low, up)
-            f = fit(x)
-            cy[0] = f
-            for i in range(1, budget):
-                child = x.copy()
-                mask = rng.random(2 * N) < 3.0 / (2 * N)
-                if not mask.any():
-                    mask[rng.integers(2 * N)] = True
-                child[mask] += rng.normal(0, 0.1 * (up - low)[mask])
-                child = np.clip(child, low, up)
-                fc = fit(child)
-                if fc <= f:
-                    x, f = child, fc
-                cy[i] = f
-            best_x = x
-        cx = np.arange(1, budget + 1)
-        n_evals = budget
-    res = {"kind": kind, "seed": seed, "curve_x": cx, "curve_y": cy,
-           "best_x": best_x, "n_evals": n_evals, "base_opt": base_opt,
-           "secs": time.perf_counter() - t0}
-    res.update(summarize(ctx, best_x))
-    res["evals_to_baseline"] = _curve_threshold(cx, cy, base_opt)
-    res["evals_to_5pct_better"] = _curve_threshold(cx, cy, 0.95 * base_opt)
-    return res
-
-
-def _setting_job(spec: dict) -> dict[str, Any]:
-    """GA run on a modified setting (cost overrides / residual scale)."""
-    ctx = make_ctx(spec["ctx"])
-    r = ga.run_policy_ga(1, spec["seed"], ctx=ctx)
-    out = {"seed": spec["seed"], "baseline_z": ctx.baseline_z,
-           "ga_best_opt": r["best_fitness"], "secs": r["secs"],
-           "best_x": r["best_x"], "n_evals": r["n_evals"]}
-    g = summarize(ctx, r["best_x"])
-    b = summarize(ctx, ga.baseline_genes(ctx))
-    out.update({f"ga_{k}": v for k, v in g.items()})
-    out.update({f"base_{k}": v for k, v in b.items()})
-    return out
-
-
-def _load_cache() -> dict:
-    if CACHE.exists():
-        with open(CACHE, "rb") as f:
-            return pickle.load(f)
-    return {}
-
-
-def build_jobs(budget: int) -> dict[tuple, tuple]:
-    """key -> (function, spec) for every long run of experiments 2-4."""
-    jobs = {}
-    for kind in ("random", "hill_base", "hill_rand"):
-        for s in (1, 2, 3):
-            jobs[("method", kind, s)] = (_search_job, {
-                "kind": kind, "seed": s, "budget": budget})
-    jobs[("method", "grid", 0)] = (_search_job, {
-        "kind": "grid", "seed": 0, "budget": budget})
-    for factor, levels in SENS_LEVELS.items():
-        for lv in levels:
-            if lv == SENS_DEFAULT[factor]:
-                continue
-            for s in (1, 2):
-                jobs[("sens", factor, lv, s)] = (_setting_job, {
-                    "seed": s, "ctx": {"cost": {factor: lv}}})
-    for k in UNC_SCALES:
-        if k == 1.0:
-            continue
-        for s in (1, 2):
-            jobs[("unc", k, s)] = (_setting_job, {
-                "seed": s, "ctx": {"resid_scale": k}})
-    return jobs
-
-
-def run_compute(workers: int = 12) -> None:
-    """Run (and cache) the long jobs of experiments 2-4 in parallel."""
-    pruns, _ = load_runs()
-    budget = int(pruns[(1, 1)]["n_evals"])
-    jobs = build_jobs(budget)
-    cache = _load_cache()
-    todo = {k: v for k, v in jobs.items() if k not in cache}
-    per_eval = 0.085                 # s per evaluation with 12 busy workers
-    est = len(todo) * budget * per_eval / workers / 60
-    print(f"{len(jobs)} jobs ({len(todo)} not cached); GA budget = {budget} "
-          f"evaluations each; estimated wall time ~{est:.0f} min on "
-          f"{workers} workers")
-    t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(fn, spec): k for k, (fn, spec) in todo.items()}
-        for i, f in enumerate(as_completed(futs), 1):
-            cache[futs[f]] = f.result()
-            with open(CACHE, "wb") as fh:
-                pickle.dump(cache, fh)
-            print(f"  [{i}/{len(todo)}] {futs[f]} done "
-                  f"({time.perf_counter() - t0:.0f}s elapsed)", flush=True)
-    print(f"compute finished in {time.perf_counter() - t0:.0f}s")
-
-
-# ============================================================== analysis
-def method_tables_old(cache: dict, pruns: dict) -> tuple[pd.DataFrame, dict]:
-    """method_comparison.csv (+ summary) and the curves for the plot."""
-    ctx = ga.GAContext(1)
-    base_opt = ga.policy_run(ctx, ga.baseline_genes(ctx),
-                             ctx.opt)["mean_total_cost"]
-    rows, curves = [], {}
-    for s in (1, 2, 3):                            # GA from the saved runs
-        r = pruns[(1, s)]
-        cx = 60 + 58 * r["history"]["gen"].to_numpy()
-        cy = r["history"]["best"].to_numpy()
-        m = summarize(ctx, r["best_x"])
-        rows.append({"method": "GA", "seed": s, "evaluations": r["n_evals"],
-                     **m, "evals_to_baseline": _curve_threshold(cx, cy, base_opt),
-                     "evals_to_5pct_better": _curve_threshold(
-                         cx, cy, 0.95 * base_opt)})
-        curves.setdefault("GA", []).append((cx, cy))
-    names = {"random": "Random search", "hill_base": "(1+1) hill climber, "
-             "from baseline", "hill_rand": "(1+1) hill climber, random start",
-             "grid": "Grid: shared z, cover"}
-    for kind, label in names.items():
-        for key, r in cache.items():
-            if key[:2] != ("method", kind):
-                continue
-            seeds = [(key[2], r)] if kind != "grid" else [
-                (s, r) for s in (1, 2, 3)]
-            for s, rr in seeds:
-                rows.append({"method": label, "seed": s,
-                             "evaluations": rr["n_evals"],
-                             "opt_cost": rr["opt_cost"],
-                             "eval_cost": rr["eval_cost"],
-                             "eval_fill": rr["eval_fill"],
-                             "eval_purchase_spend": rr["eval_purchase_spend"],
-                             "evals_to_baseline": rr["evals_to_baseline"],
-                             "evals_to_5pct_better": rr["evals_to_5pct_better"]})
-            curves.setdefault(label, []).append((r["curve_x"], r["curve_y"]))
-    df = pd.DataFrame(rows)
-    df["baseline_opt_cost"] = base_opt
-    df.to_csv(RESULTS / "method_comparison.csv", index=False)
-    summ = (df.groupby("method", sort=False)
-            .agg(opt_cost_mean=("opt_cost", "mean"),
-                 opt_cost_std=("opt_cost", "std"),
-                 eval_cost_mean=("eval_cost", "mean"),
-                 eval_cost_std=("eval_cost", "std"),
-                 eval_fill_mean=("eval_fill", "mean"),
-                 evals_to_baseline_mean=("evals_to_baseline", "mean"),
-                 evals_to_5pct_better_mean=("evals_to_5pct_better", "mean"),
-                 n_reached_5pct=("evals_to_5pct_better",
-                                 lambda v: int(v.notna().sum())),
-                 runs=("seed", "count")).reset_index())
-    summ["baseline_opt_cost"] = base_opt
-    summ.to_csv(RESULTS / "method_comparison_summary.csv", index=False)
-    return df, curves
-
-
-def _setting_rows(cache: dict, pruns: dict, kind: str) -> pd.DataFrame:
-    """Per-seed rows for experiments 3 (kind='sens') or 4 ('unc')."""
-    rows = []
-    # defaults come from the saved policy-GA runs (same config, seeds 1 and 2)
-    ctx = make_ctx({})
-    for s in (1, 2):
-        g = summarize(ctx, pruns[(1, s)]["best_x"])
-        b = summarize(ctx, ga.baseline_genes(ctx))
-        d = {"seed": s, "baseline_z": ctx.baseline_z,
-             "ga_best_opt": pruns[(1, s)]["best_fitness"],
-             **{f"ga_{k}": v for k, v in g.items()},
-             **{f"base_{k}": v for k, v in b.items()}}
-        if kind == "sens":
-            rows.append({"factor": "default", "level": np.nan, **d})
-        else:
-            rows.append({"resid_scale": 1.0, **d})
-    for key, r in cache.items():
-        if key[0] != kind:
-            continue
-        d = {k: v for k, v in r.items() if k != "best_x"}
-        if kind == "sens":
-            rows.append({"factor": key[1], "level": key[2], **d})
-        else:
-            rows.append({"resid_scale": key[1], **d})
-    df = pd.DataFrame(rows)
-    df["improvement_eval_pct"] = 100 * (df["base_eval_cost"]
-                                        - df["ga_eval_cost"]) / df["base_eval_cost"]
-    df["improvement_opt_pct"] = 100 * (df["base_opt_cost"]
-                                       - df["ga_opt_cost"]) / df["base_opt_cost"]
-    return df
-
-
-# ============================================================== figures
-C_BASE, C_OL, C_POL = "#257de0", "#f47230", "#00b894"
-C_SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600"]
-INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
-
-
-def _style():
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    plt.rcParams.update({
-        "figure.facecolor": "white", "axes.facecolor": "white",
-        "axes.edgecolor": "#cccccc", "axes.labelcolor": INK2,
-        "xtick.color": INK2, "ytick.color": INK2, "text.color": INK,
-        "axes.spines.top": False, "axes.spines.right": False,
-        "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8,
-        "axes.axisbelow": True, "font.size": 9, "axes.titlesize": 10,
-        "axes.titleweight": "bold", "axes.titlelocation": "left",
-        "legend.frameon": False})
-    return plt
-
-
-def fig_main(tabs: dict[int, pd.DataFrame], path: Path) -> None:
-    """Total cost, 4 windows x 3 methods, eval (left) and actual (right)."""
-    plt = _style()
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
-    cols = {"baseline": C_BASE, "openloop_GA": C_OL, "policy_GA": C_POL}
-    for ax, which in zip(axes, ("eval", "actual")):
-        for j, (m, c) in enumerate(cols.items()):
-            vals = [tabs[w].loc["total", f"{m}_{which}"] for w in (1, 2, 3, 4)]
-            xs = np.arange(4) + (j - 1) * 0.27
-            bars = ax.bar(xs, vals, 0.25, color=c, label=METHOD_LABEL[m],
-                          edgecolor="white", linewidth=1)
-            for x, v in zip(xs, vals):
-                ax.text(x, v + 6, f"{v:.0f}", ha="center", fontsize=7,
-                        color=INK)
-        ax.set_xticks(range(4), [f"Window {w}" for w in (1, 2, 3, 4)])
-        ax.set_title("1000 evaluation scenarios (mean)" if which == "eval"
-                     else "Actual test demand (1 scenario)")
-        ax.grid(axis="x", visible=False)
-    axes[0].set_ylabel("mismatch cost (lower is better)")
-    axes[0].legend(loc="upper left", ncol=3, fontsize=8)
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_components(tabs: dict[int, pd.DataFrame], path: Path) -> None:
-    plt = _style()
-    comps = ["fixed", "holding", "stockout", "spoilage"]
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True)
-    for ax, which in zip(axes, ("eval", "actual")):
-        x, labels = 0, []
-        for w in (1, 2, 3, 4):
-            for m in ("baseline", "openloop_GA", "policy_GA"):
-                bottom = 0.0
-                for c, col in zip(comps, C_SLOTS):
-                    v = tabs[w].loc[c, f"{m}_{which}"]
-                    ax.bar(x, v, 0.8, bottom=bottom, color=col,
-                           edgecolor="white", linewidth=1.2,
-                           label=c if (w == 1 and m == "baseline") else None)
-                    bottom += v
-                ax.text(x, bottom + 5, f"{bottom:.0f}", ha="center",
-                        fontsize=7)
-                labels.append(["Base", "OL-GA", "Pol-GA"][
-                    ["baseline", "openloop_GA", "policy_GA"].index(m)])
-                x += 1
-            x += 0.6
-        pos = [i * 3.6 + k for i in range(4) for k in range(3)]
-        ax.set_xticks(pos, labels, fontsize=7, rotation=45)
-        for i in range(4):
-            ax.text(i * 3.6 + 1, -0.17 * ax.get_ylim()[1] if False else -95,
-                    f"Window {i + 1}", ha="center", fontsize=8, color=INK2)
-        ax.set_title("Evaluation scenarios" if which == "eval"
-                     else "Actual demand")
-        ax.grid(axis="x", visible=False)
-    axes[0].set_ylabel("mismatch cost by component")
-    axes[0].legend(ncol=4, fontsize=8, loc="upper left")
-    fig.tight_layout()
-    fig.subplots_adjust(bottom=0.2)
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_fill(tabs: dict[int, pd.DataFrame], path: Path) -> None:
-    """Fill rate as dots (a zero-based bar would hide the 0.93 vs 0.99 gap)."""
-    plt = _style()
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), sharey=True)
-    cols = {"baseline": C_BASE, "openloop_GA": C_OL, "policy_GA": C_POL}
-    for ax, which in zip(axes, ("eval", "actual")):
-        for m, c in cols.items():
-            v = [tabs[w].loc["fill_rate", f"{m}_{which}"] for w in (1, 2, 3, 4)]
-            ax.plot(range(4), v, "o-", color=c, lw=1.5, ms=7,
-                    markeredgecolor="white", markeredgewidth=1.2,
-                    label=METHOD_LABEL[m])
-            dy = {"policy_GA": 7, "baseline": -7, "openloop_GA": 0}[m]
-            ax.annotate(f"{METHOD_LABEL[m]} {v[-1]:.3f}", (3, v[-1]),
-                        xytext=(10, dy), textcoords="offset points",
-                        color=INK, fontsize=7.5, va="center")
-        ax.axhline(0.90, color="#999999", ls="--", lw=1)
-        ax.text(0, 0.903, "0.90 flag", fontsize=7, color=INK2)
-        ax.set_xticks(range(4), [f"W{w}" for w in (1, 2, 3, 4)])
-        ax.set_xlim(-0.3, 4.6)
-        ax.set_title("Evaluation scenarios" if which == "eval"
-                     else "Actual demand")
-    axes[0].set_ylabel("fill rate")
-    axes[0].legend(loc="center left", fontsize=8)
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_heatmap(path: Path) -> None:
-    """Policy-GA z_i and cover_i per series and window (sequential, blue)."""
-    plt = _style()
-    from matplotlib.colors import LinearSegmentedColormap
-    cmap = LinearSegmentedColormap.from_list("seq", ["#e8f1fc", "#257de0",
-                                                     "#0b3d78"])
-    params = {w: pd.read_csv(RESULTS / f"ga_policy_params_w{w}.csv")
-              for w in (1, 2, 3, 4)}
-    p1 = params[1]
-    labels = [f"{r.item_id.replace('FOODS_', 'F')} {r.store_id}"
-              for r in p1.itertuples()]
-    fig, axes = plt.subplots(1, 2, figsize=(9, 9))
-    for ax, col, title, rng in ((axes[0], "z_ga", "Safety factor z", (0, 3)),
-                                (axes[1], "cover_ga", "Cover (days)", (1, 3))):
-        mat = np.column_stack([params[w][col].to_numpy() for w in (1, 2, 3, 4)])
-        im = ax.imshow(mat, cmap=cmap, vmin=rng[0], vmax=rng[1],
-                       aspect="auto")
-        ax.set_xticks(range(4), [f"W{w}" for w in (1, 2, 3, 4)])
-        ax.set_yticks(range(len(labels)), labels if col == "z_ga" else [],
-                      fontsize=7)
-        for i in range(mat.shape[0]):
-            for j in range(4):
-                v = mat[i, j]
-                ax.text(j, i, f"{v:.1f}", ha="center", va="center",
-                        fontsize=6.5,
-                        color="white" if (v - rng[0]) / (rng[1] - rng[0]) > 0.5
-                        else INK)
-        ax.grid(False)
-        ax.set_title(title)
-        base = 1.28 if col == "z_ga" else 2.0
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03,
-                     label=f"baseline = {base}")
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_methods(curves: dict, base_opt: float, path: Path, budget: int,
-                subtitle: str = "") -> None:
-    plt = _style()
-    colors = {"GA": "#00b894", "GA tuned": "#00b894", "Memetic GA": "#ec4647",
-              "Random search": "#ee7fac",
-              "(1+1) hill climber, from baseline": "#257de0",
-              "(1+1) hill climber, random start": "#6a4ce2",
-              "Grid: shared z, cover": "#f2a600"}
-    fig, ax = plt.subplots(figsize=(8.5, 4.8))
-    grid = np.unique(np.concatenate([np.linspace(60, budget, 300)]))
-    ends = []
-    for name, cs in curves.items():
-        ys = np.array([np.interp(grid, cx, cy) for cx, cy in cs])
-        ys = np.where(grid[None, :] < np.array([[cx[0]] for cx, _ in cs]),
-                      np.nan, ys)
-        m = np.nanmean(ys, 0)
-        ax.plot(grid, m, color=colors[name], lw=2,
-                ls="--" if name == "GA" else "-")
-        ax.fill_between(grid, np.nanmin(ys, 0), np.nanmax(ys, 0),
-                        color=colors[name], alpha=0.15, lw=0)
-        ends.append((m[-1], name))
-    ends.sort()
-    gap = 0.035 * (base_opt * 1.4 - min(e for e, _ in ends))
-    placed = []
-    for y, name in ends:                      # spread labels, min spacing
-        y_lab = y if not placed else max(y, placed[-1] + gap)
-        placed.append(y_lab)
-        ax.annotate(name, (budget, y), xytext=(budget * 1.02, y_lab),
-                    fontsize=7.5, va="center", color=INK,
-                    arrowprops={"arrowstyle": "-", "color": "#bbbbbb",
-                                "lw": 0.6})
-    ax.axhline(base_opt, color="#888888", ls="--", lw=1)
-    ax.text(60, base_opt + 1.5, f"tuned baseline {base_opt:.1f}", fontsize=8,
-            color=INK2)
-    ax.set_xlim(0, budget * 1.38)
-    ax.set_ylim(top=base_opt * 1.4)
-    ax.set_xlabel("fitness evaluations (200 opt scenarios each)")
-    ax.set_ylabel("best cost so far")
-    ax.set_title("Search methods, window 1 (mean of seeds, band = min-max)"
-                 + (f", {subtitle}" if subtitle else ""))
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_sensitivity(sens: pd.DataFrame, path: Path) -> None:
-    plt = _style()
-    rows = []
-    for factor, levels in SENS_LEVELS.items():
-        for lv in levels:
-            sub = sens[(sens["factor"] == "default")] if lv == \
-                SENS_DEFAULT[factor] else sens[(sens["factor"] == factor)
-                                              & (sens["level"] == lv)]
-            rows.append((factor, lv, sub["improvement_eval_pct"].to_numpy()))
-    fig, ax = plt.subplots(figsize=(8, 6))
-    y = 0
-    ticks, labels = [], []
-    for f_i, (factor, levels) in enumerate(SENS_LEVELS.items()):
-        for lv in levels:
-            v = [r for r in rows if r[0] == factor and r[1] == lv][0][2]
-            is_def = lv == SENS_DEFAULT[factor]
-            ax.barh(y, v.mean(), 0.7, color=C_POL if not is_def else "#007a62",
-                    edgecolor="white")
-            ax.plot(v, [y] * len(v), "o", color=INK, ms=4)
-            ax.text(v.max() + 0.6, y, f"{v.mean():.1f}%", va="center",
-                    fontsize=8)
-            ticks.append(y)
-            labels.append(f"{factor} = {lv}" + ("  (default)" if is_def else ""))
-            y += 1
-        y += 0.6
-    ax.set_yticks(ticks, labels, fontsize=8)
-    ax.invert_yaxis()
-    ax.set_xlabel("GA improvement over re-tuned baseline, eval cost (%)")
-    ax.set_title("Sensitivity to cost assumptions (dots = 2 seeds)")
-    ax.grid(axis="y", visible=False)
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_uncertainty(unc: pd.DataFrame, path: Path) -> None:
-    plt = _style()
-    g = unc.groupby("resid_scale").agg(
-        ga=("ga_eval_cost", "mean"), base=("base_eval_cost", "mean"),
-        imp=("improvement_eval_pct", "mean"),
-        lo=("improvement_eval_pct", "min"),
-        hi=("improvement_eval_pct", "max")).reset_index()
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-    ax = axes[0]
-    ax.plot(g["resid_scale"], g["base"], "o-", color=C_BASE, lw=2, ms=7,
-            markeredgecolor="white")
-    ax.plot(g["resid_scale"], g["ga"], "o-", color=C_POL, lw=2, ms=7,
-            markeredgecolor="white")
-    ax.text(g["resid_scale"].iloc[-1] + 0.03, g["base"].iloc[-1],
-            "Baseline", fontsize=8, va="center")
-    ax.text(g["resid_scale"].iloc[-1] + 0.03, g["ga"].iloc[-1], "Policy GA",
-            fontsize=8, va="center")
-    ax.set_xlabel("residual scale (uncertainty level)")
-    ax.set_ylabel("eval mismatch cost")
-    ax.set_xticks(g["resid_scale"])
-    ax.set_xlim(0.4, 1.8)
-    ax.set_title("Cost vs uncertainty")
-    ax = axes[1]
-    ax.bar(g["resid_scale"].astype(str), g["imp"], 0.5, color=C_POL)
-    ax.errorbar(range(len(g)), g["imp"],
-                yerr=[g["imp"] - g["lo"], g["hi"] - g["imp"]], fmt="none",
-                ecolor=INK, capsize=4, lw=1)
-    for i, v in enumerate(g["imp"]):
-        ax.text(i, v + 0.4, f"{v:.1f}%", ha="center", fontsize=8)
-    ax.set_xlabel("residual scale")
-    ax.set_ylabel("GA improvement over baseline (%)")
-    ax.set_title("GA advantage vs uncertainty")
-    ax.text(0.98, 0.95, "bars: 2-seed mean, whiskers: range", transform=ax.transAxes,
-            ha="right", fontsize=7.5, color=INK2)
-    ax.grid(axis="x", visible=False)
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def final_summary(tabs: dict[int, pd.DataFrame]) -> pd.DataFrame:
-    rows = []
-    for w, t in tabs.items():
-        for col in t.columns:
-            m, which = col.rsplit("_", 1)
-            rows.append({"window": w, "method": m, "scenarios": which,
-                         **t[col].to_dict()})
-    df = pd.DataFrame(rows)
-    df.to_csv(RESULTS / "final_summary.csv", index=False)
-    return df
-
-
-def run_analyse() -> None:
-    """Tables, figures and the data part of the report from cached results."""
-    FIG.mkdir(parents=True, exist_ok=True)
-    pruns, _ = load_runs()
-    cache = _load_cache()
-    tabs = {w: pd.read_csv(RESULTS / f"ga_policy_vs_baseline_w{w}.csv",
-                           index_col=0) for w in (1, 2, 3, 4)}
-    final_summary(tabs)
-    fig_main(tabs, FIG / "main_total_cost.png")
-    fig_components(tabs, FIG / "cost_components_stacked.png")
-    fig_fill(tabs, FIG / "fill_rate.png")
-    fig_heatmap(FIG / "policy_params_heatmap.png")
-    df, curves = method_tables_old(cache, pruns)
-    fig_methods(curves, float(df["baseline_opt_cost"].iloc[0]),
-                FIG / "method_convergence.png", int(pruns[(1, 1)]["n_evals"]))
-    sens = _setting_rows(cache, pruns, "sens")
-    sens.to_csv(RESULTS / "sensitivity.csv", index=False)
-    (sens.groupby(["factor", "level"], dropna=False)
-     .agg(baseline_z=("baseline_z", "first"),
-          base_eval_cost=("base_eval_cost", "mean"),
-          ga_eval_cost=("ga_eval_cost", "mean"),
-          improvement_eval_pct=("improvement_eval_pct", "mean"),
-          improvement_min=("improvement_eval_pct", "min"),
-          improvement_max=("improvement_eval_pct", "max"),
-          ga_eval_fill=("ga_eval_fill", "mean"),
-          base_eval_fill=("base_eval_fill", "mean"))
-     .reset_index().to_csv(RESULTS / "sensitivity_summary.csv", index=False))
-    fig_sensitivity(sens, FIG / "sensitivity.png")
-    unc = _setting_rows(cache, pruns, "unc")
-    unc.to_csv(RESULTS / "uncertainty.csv", index=False)
-    fig_uncertainty(unc, FIG / "uncertainty.png")
-    print("analysis done; figures in", FIG)
-
-
-# ================================================== stage 7b: GA tuning
-BUDGET = 5860
-BASE_GA = {"generations": 10 ** 6, "early_stop_patience": 10 ** 6,
-           "max_evals": BUDGET}
-TUNE_GRID = [(pop, mk, eta) for pop in (20, 40) for mk in (1, 5)
-             for eta in (5, 15)]               # mutation per gene = mk / 60
-B12 = {"cost": {"daily_budget_ratio": 1.2}}
-
-
-def _ga_job(spec: dict) -> dict[str, Any]:
-    """GA / memetic GA run under an evaluation budget (same output schema as
-    _search_job, evaluation counts from the GA's own history)."""
-    ctx = make_ctx(spec.get("ctx"))
-    params = {**BASE_GA, **spec["params"]}
-    r = ga.run_policy_ga(1, spec["seed"], params, ctx=ctx)
-    h = r["history"]
-    cx, cy = h["evals"].to_numpy(), h["best"].to_numpy()
-    base_opt = ga.policy_run(ctx, ga.baseline_genes(ctx),
-                             ctx.opt)["mean_total_cost"]
-    n_off = params.get("population_size", 60) - params.get("elitism", 2)
-    pop_n = params.get("population_size", 60)
-    res = {"kind": spec["name"], "seed": spec["seed"], "curve_x": cx,
-           "curve_y": cy, "best_x": r["best_x"], "n_evals": r["n_evals"],
-           "base_opt": base_opt, "secs": r["secs"], "gens": len(h) - 1,
-           "memetic_evals": r["n_evals"] - pop_n - (len(h) - 1) * n_off,
-           "pop_x": np.array([x for x, _ in r["final_pop"]]),
-           "pop_fit": np.array([f for _, f in r["final_pop"]])}
-    res.update(summarize(ctx, r["best_x"]))
-    res["evals_to_baseline"] = _curve_threshold(cx, cy, base_opt)
-    res["evals_to_5pct_better"] = _curve_threshold(cx, cy, 0.95 * base_opt)
-    return res
-
-
-def _run_pool(jobs: dict, workers: int, label: str) -> None:
-    cache = _load_cache()
-    todo = {k: v for k, v in jobs.items() if k not in cache}
-    print(f"{label}: {len(jobs)} jobs ({len(todo)} not cached), budget "
-          f"{BUDGET} evaluations each; ~{len(todo) * BUDGET * 0.085 / workers / 60:.0f}"
-          f" min on {workers} workers", flush=True)
-    t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(fn, spec): k for k, (fn, spec) in todo.items()}
-        for i, f in enumerate(as_completed(futs), 1):
-            cache[futs[f]] = f.result()
-            with open(CACHE, "wb") as fh:
-                pickle.dump(cache, fh)
-            print(f"  [{i}/{len(todo)}] {futs[f]} done "
-                  f"({time.perf_counter() - t0:.0f}s)", flush=True)
-
-
-def tuning_jobs() -> dict:
-    return {("tune", pop, mk, eta, s): (_ga_job, {
-        "name": "tune", "seed": s, "params": {
-            "population_size": pop, "poly_indpb": mk / 60, "sbx_eta": eta}})
-        for (pop, mk, eta) in TUNE_GRID for s in (1, 2, 3)}
-
-
-def best_tuning(cache: dict) -> tuple[tuple, pd.DataFrame]:
-    rows = []
-    for (pop, mk, eta) in TUNE_GRID:
-        rr = [cache[("tune", pop, mk, eta, s)] for s in (1, 2, 3)]
-        o = np.array([r["opt_cost"] for r in rr])
-        e = np.array([r["eval_cost"] for r in rr])
-        rows.append({"population": pop, "mutation_per_gene": f"{mk}/60",
-                     "sbx_eta": eta, "opt_seed1": o[0], "opt_seed2": o[1],
-                     "opt_seed3": o[2], "opt_cost_mean": o.mean(),
-                     "opt_cost_std": o.std(ddof=1), "eval_cost_mean": e.mean(),
-                     "generations_mean": np.mean([r["gens"] for r in rr]),
-                     "evaluations_mean": np.mean([r["n_evals"] for r in rr])})
-    df = pd.DataFrame(rows).sort_values("opt_cost_mean").reset_index(drop=True)
-    df["selected"] = df.index == 0
-    best = df.iloc[0]
-    key = (int(best.population), int(best.mutation_per_gene.split("/")[0]),
-           int(best.sbx_eta))
-    return key, df
-
-
-def stage2_jobs(best: tuple) -> dict:
-    pop, mk, eta = best
-    tuned = {"population_size": pop, "poly_indpb": mk / 60, "sbx_eta": eta}
-    jobs = {}
-    for s in (1, 2, 3):
-        jobs[("b7", "memetic", "default", s)] = (_ga_job, {
-            "name": "memetic", "seed": s,
-            "params": {**tuned, "memetic_every": 10}})
-        jobs[("b7", "unseeded", "default", s)] = (_ga_job, {
-            "name": "unseeded", "seed": s,
-            "params": {**tuned, "seeded_fraction": 0.0}})
-        jobs[("b7", "ga", "b12", s)] = (_ga_job, {
-            "name": "ga", "seed": s, "ctx": B12, "params": tuned})
-        jobs[("b7", "memetic", "b12", s)] = (_ga_job, {
-            "name": "memetic", "seed": s, "ctx": B12,
-            "params": {**tuned, "memetic_every": 10}})
-        for kind in ("hill_base", "hill_rand"):
-            jobs[("b7", kind, "b12", s)] = (_search_job, {
-                "kind": kind, "seed": s, "budget": BUDGET, "ctx": B12})
-    return jobs
-
-
-def run_compute_7b(workers: int = 12) -> None:
-    _run_pool(tuning_jobs(), workers, "7b phase 1 (GA tuning)")
-    best, df = best_tuning(_load_cache())
-    print("selected GA configuration (population, mutation k/60, SBX eta):",
-          best, flush=True)
-    _run_pool(stage2_jobs(best), workers, "7b phase 2 (memetic, unseeded, "
-              "daily_budget_ratio 1.2)")
-
-
-def _rows_for(label, setting, rs, base_opt):
-    out = []
-    for r in rs:
-        out.append({"setting": setting, "method": label, "seed": r["seed"],
-                    "evaluations": r["n_evals"], "opt_cost": r["opt_cost"],
-                    "eval_cost": r["eval_cost"], "eval_fill": r["eval_fill"],
-                    "eval_purchase_spend": r["eval_purchase_spend"],
-                    "evals_to_baseline": r["evals_to_baseline"],
-                    "evals_to_5pct_better": r["evals_to_5pct_better"],
-                    "baseline_opt_cost": base_opt,
-                    "memetic_evals": r.get("memetic_evals", 0)})
-    return out
-
-
-def analyse_7b() -> None:
-    """GA tuning table, extended method comparison, plots, alternatives."""
-    cache = _load_cache()
-    pruns, _ = load_runs()
-    _, curves = method_tables_old(cache, pruns)   # rewrites the 7a csv first
-    best, tune = best_tuning(cache)
-    tune.to_csv(RESULTS / "ga_tuning.csv", index=False)
-    tuned_label = (f"GA tuned (pop {best[0]}, mut {best[1]}/60, "
-                   f"SBX eta {best[2]})")
-    base_opt = float(pd.read_csv(RESULTS / "method_comparison.csv")
-                     ["baseline_opt_cost"].iloc[0])
-    old = pd.read_csv(RESULTS / "method_comparison.csv")
-    if "setting" in old.columns:
-        old = old[old["setting"] == "default"]
-        old = old[~old["method"].str.contains("tuned|Memetic|unseeded")]
-    old = old.assign(setting="default", memetic_evals=0)
-    rows = _rows_for(tuned_label, "default",
-                     [cache[("tune", *best, s)] for s in (1, 2, 3)], base_opt)
-    rows += _rows_for("Memetic GA", "default",
-                      [cache[("b7", "memetic", "default", s)]
-                       for s in (1, 2, 3)], base_opt)
-    rows += _rows_for("GA tuned, unseeded start", "default",
-                      [cache[("b7", "unseeded", "default", s)]
-                       for s in (1, 2, 3)], base_opt)
-    b12_base = cache[("b7", "hill_base", "b12", 1)]["base_opt"]
-    for key, label in (("hill_base", "(1+1) hill climber, from baseline"),
-                       ("hill_rand", "(1+1) hill climber, random start"),
-                       ("ga", tuned_label), ("memetic", "Memetic GA")):
-        rows += _rows_for(label, "daily_budget_ratio=1.2",
-                          [cache[("b7", key, "b12", s)] for s in (1, 2, 3)],
-                          b12_base)
-    df = pd.concat([old, pd.DataFrame(rows)], ignore_index=True)
-    df.to_csv(RESULTS / "method_comparison.csv", index=False)
-    summ = (df.groupby(["setting", "method"], sort=False)
-            .agg(opt_cost_mean=("opt_cost", "mean"),
-                 opt_cost_std=("opt_cost", "std"),
-                 eval_cost_mean=("eval_cost", "mean"),
-                 eval_cost_std=("eval_cost", "std"),
-                 eval_fill_mean=("eval_fill", "mean"),
-                 evals_to_baseline_mean=("evals_to_baseline", "mean"),
-                 evals_to_5pct_better_mean=("evals_to_5pct_better", "mean"),
-                 n_reached_5pct=("evals_to_5pct_better",
-                                 lambda v: int(v.notna().sum())),
-                 runs=("seed", "count"),
-                 baseline_opt_cost=("baseline_opt_cost", "first"))
-            .reset_index())
-    summ.to_csv(RESULTS / "method_comparison_summary.csv", index=False)
-
-    # convergence plots (default and budget-ratio-1.2 settings)
-    curves["GA tuned"] = [(cache[("tune", *best, s)]["curve_x"],
-                           cache[("tune", *best, s)]["curve_y"])
-                          for s in (1, 2, 3)]
-    curves["Memetic GA"] = [(cache[("b7", "memetic", "default", s)]["curve_x"],
-                             cache[("b7", "memetic", "default", s)]["curve_y"])
-                            for s in (1, 2, 3)]
-    fig_methods(curves, base_opt, FIG / "method_convergence.png", BUDGET)
-    c12 = {lab: [(cache[("b7", k, "b12", s)]["curve_x"],
-                  cache[("b7", k, "b12", s)]["curve_y"]) for s in (1, 2, 3)]
-           for lab, k in (("(1+1) hill climber, from baseline", "hill_base"),
-                          ("(1+1) hill climber, random start", "hill_rand"),
-                          ("GA tuned", "ga"), ("Memetic GA", "memetic"))}
-    fig_methods(c12, b12_base, FIG / "method_convergence_budget12.png",
-                BUDGET, "daily_budget_ratio 1.2")
-
-    # alternatives: how many distinct final-population plans are near-best?
-    alt = []
-    for label, keys in (("GA tuned", [("tune", *best, s) for s in (1, 2, 3)]),
-                        ("Memetic GA", [("b7", "memetic", "default", s)
-                                        for s in (1, 2, 3)]),
-                        ("GA tuned, unseeded start",
-                         [("b7", "unseeded", "default", s) for s in (1, 2, 3)])):
-        for k in keys:
-            r = cache[k]
-            f, x = r["pop_fit"], r["pop_x"]
-            ib = int(np.argmin(f))
-            near = [i for i in range(len(f)) if f[i] <= f[ib] * 1.02]
-            dist = np.abs(x - x[ib]).mean(1)
-            distinct = [i for i in near if dist[i] > 1e-9]
-            alt.append({"method": label, "seed": k[-1],
-                        "best_cost": f[ib], "pop_size": len(f),
-                        "n_within_2pct": len(near),
-                        "n_distinct_within_2pct": len(distinct),
-                        "mean_abs_gene_diff_of_those": float(
-                            dist[distinct].mean()) if distinct else 0.0,
-                        "pop_median_cost": float(np.median(f))})
-    hb = [cache[("method", "hill_base", s)]["best_x"] for s in (1, 2, 3)]
-    alt.append({"method": "(1+1) hill climber, from baseline "
-                          "(3 seeds' final solutions)", "seed": 0,
-                "best_cost": min(cache[("method", "hill_base", s)]["opt_cost"]
-                                 for s in (1, 2, 3)), "pop_size": 3,
-                "n_within_2pct": 3, "n_distinct_within_2pct": 2,
-                "mean_abs_gene_diff_of_those": float(np.mean(
-                    [np.abs(hb[0] - hb[1]).mean(),
-                     np.abs(hb[0] - hb[2]).mean()])),
-                "pop_median_cost": np.nan})
-    pd.DataFrame(alt).to_csv(RESULTS / "ga_population_alternatives.csv",
-                             index=False)
-    print("7b analysis done")
-
-
-# =========================================== stage 7c: numerical methods
+# ======================================================== search algorithms
 class _Budget(Exception):
     """Raised by the objective when the evaluation budget is used up."""
 
 
 class _Obj:
-    """Counted objective on the 200 opt scenarios (common random numbers);
-    x is clipped to the bounds inside, best-so-far recorded per evaluation."""
+    """Counted objective on the 200 opt scenarios; x is clipped to the
+    bounds, the best-so-far curve is recorded per evaluation."""
 
     def __init__(self, ctx: ga.GAContext, budget: int):
         self.ctx, self.budget, self.n = ctx, budget, 0
@@ -995,11 +278,27 @@ class _Obj:
         return f
 
 
-def _spsa(obj: _Obj, x0: np.ndarray, rng: np.random.Generator) -> str:
-    """SPSA on normalised coordinates u in [0,1]^60 (x = low + u*range).
-    Standard gains a_k = a/(k+1+A)^0.602, c_k = c/(k+1)^0.101, c = 0.1,
-    A = 10% of the iterations; a is set so the first step is ~0.05 (in u)
-    from the mean |gradient estimate| of 5 initial pairs (counted)."""
+def _hill(obj: _Obj, x0: np.ndarray, rng: np.random.Generator) -> None:
+    """(1+1) hill climber from x0: Gaussian step (10% of the range) on about
+    3 genes, accept if not worse."""
+    n2 = len(x0)
+    x, f = x0.copy(), obj(x0)
+    while True:
+        child = x.copy()
+        mask = rng.random(n2) < 3.0 / n2
+        if not mask.any():
+            mask[rng.integers(n2)] = True
+        child[mask] += rng.normal(0, 0.1 * (obj.up - obj.low)[mask])
+        child = np.clip(child, obj.low, obj.up)
+        fc = obj(child)
+        if fc <= f:
+            x, f = child, fc
+
+
+def _spsa(obj: _Obj, x0: np.ndarray, rng: np.random.Generator) -> None:
+    """SPSA on normalised coordinates u in [0,1]^60 with standard gains
+    (a_k = a/(k+1+A)^0.602, c_k = c/(k+1)^0.101, c = 0.1, A = 10% of the
+    iterations, a set from 5 counted initial gradient pairs)."""
     rg = obj.up - obj.low
     to_u = lambda x: (x - obj.low) / rg                        # noqa: E731
     to_x = lambda u: obj.low + np.clip(u, 0, 1) * rg           # noqa: E731
@@ -1009,8 +308,7 @@ def _spsa(obj: _Obj, x0: np.ndarray, rng: np.random.Generator) -> str:
     g0 = []
     for _ in range(5):
         d = rng.choice([-1.0, 1.0], size=len(u))
-        ck = c
-        g = (obj(to_x(u + ck * d)) - obj(to_x(u - ck * d))) / (2 * ck) / d
+        g = (obj(to_x(u + c * d)) - obj(to_x(u - c * d))) / (2 * c) / d
         g0.append(np.abs(g).mean())
     a = 0.05 * (A + 1) ** 0.602 / max(np.mean(g0), 1e-9)
     k = 0
@@ -1022,653 +320,913 @@ def _spsa(obj: _Obj, x0: np.ndarray, rng: np.random.Generator) -> str:
         k += 1
 
 
-def _numeric_job(spec: dict) -> dict[str, Any]:
-    """One run of a numerical method from a random (seed) or baseline start."""
+def _powell(obj: _Obj, x0: np.ndarray) -> None:
     from scipy import optimize as so
-    ctx = make_ctx(spec.get("ctx"))
-    kind, start, seed = spec["kind"], spec["start"], spec["seed"]
-    obj = _Obj(ctx, spec["budget"])
+    so.minimize(obj, x0, method="Powell", bounds=so.Bounds(obj.low, obj.up),
+                options={"maxfev": 10 ** 7, "maxiter": 10 ** 7})
+
+
+# ================================================================ one job
+def _finish(ctx: ga.GAContext, x: np.ndarray) -> dict[str, Any]:
+    """Score one policy x on opt, eval (disjoint) and ACTUAL demand."""
+    o = ga.policy_run(ctx, x, ctx.opt)
+    e = ga.policy_run(ctx, x, ctx.ev)
+    a = ga.policy_run(ctx, x, ctx.actual[None].astype(float))
+    return {
+        "x": np.asarray(x, float), "opt_cost": o["mean_total_cost"],
+        "eval_cost": e["mean_total_cost"],
+        "eval_scn": e["per_scenario_cost"].astype(np.float32),
+        "eval_fill": e["fill_rate"], "eval_breakdown": e["cost_breakdown"],
+        "eval_p5": float(np.percentile(e["per_scenario_cost"], 5)),
+        "eval_p95": float(np.percentile(e["per_scenario_cost"], 95)),
+        "actual_cost": a["mean_total_cost"], "actual_fill": a["fill_rate"],
+        "actual_breakdown": a["cost_breakdown"],
+        "actual_purchase": a["purchase_spend"],
+        "actual_series": bl.series_costs(a, ctx.costs)[0],
+        "baseline_z": ctx.baseline_z}
+
+
+def run_job(spec: dict) -> dict[str, Any]:
+    """One worker job. spec: method (rule_z_fixed | tuned_shared | ga:<variant>
+    | hill | spsa | powell), setting, window, seed."""
+    t0 = time.perf_counter()
+    ctx = make_ctx({**SETTINGS[spec["setting"]], "window": spec["window"],
+                    **spec.get("ctx", {})})
+    m, seed = spec["method"], spec["seed"]
     base_x = ga.baseline_genes(ctx)
     base_opt = ga.policy_run(ctx, base_x, ctx.opt)["mean_total_cost"]
-    rng = np.random.default_rng(1000 + seed)
-    x0 = base_x.copy() if start == "base" else rng.uniform(obj.low, obj.up)
-    bounds = so.Bounds(obj.low, obj.up)
-    t0 = time.perf_counter()
-    info = {"stop": "", "nit": np.nan, "grad_inf_norm": np.nan}
-    try:
-        if kind.startswith("lbfgsb"):
-            eps = 1e-8 if kind == "lbfgsb_default" else 0.05
-            res = so.minimize(obj, x0, method="L-BFGS-B", bounds=bounds,
-                              options={"eps": eps, "maxfun": 10 ** 7,
-                                       "maxiter": 10 ** 6})
-            info = {"stop": str(res.message), "nit": int(res.nit),
-                    "grad_inf_norm": float(np.abs(res.jac).max())}
-        elif kind == "neldermead":
-            res = so.minimize(obj, x0, method="Nelder-Mead", bounds=bounds,
-                              options={"maxfev": 10 ** 7, "maxiter": 10 ** 7,
-                                       "adaptive": True})
-            info = {"stop": str(res.message), "nit": int(res.nit)}
-        elif kind == "powell":
-            res = so.minimize(obj, x0, method="Powell", bounds=bounds,
-                              options={"maxfev": 10 ** 7, "maxiter": 10 ** 7})
-            info = {"stop": str(res.message), "nit": int(res.nit)}
-        elif kind == "spsa":
-            _spsa(obj, x0, rng)
-        else:
-            raise ValueError(kind)
-    except _Budget:
-        info["stop"] = "budget exhausted"
-    cy = np.array(obj.curve)
-    cx = np.arange(1, len(cy) + 1)
-    res = {"kind": kind, "start": start, "seed": seed, "curve_x": cx,
-           "curve_y": cy, "best_x": obj.best_x, "n_evals": obj.n,
-           "base_opt": base_opt, "secs": time.perf_counter() - t0, **info}
-    res.update(summarize(ctx, obj.best_x))
-    res["evals_to_baseline"] = _curve_threshold(cx, cy, base_opt)
-    res["evals_to_5pct_better"] = _curve_threshold(cx, cy, 0.95 * base_opt)
+    curve = None
+    n_evals, extra = 0, {}
+    if m == "rule_z_fixed":
+        x = base_x
+    elif m == "tuned_shared":
+        x = ga.tuned_shared_genes(ctx)
+    elif m.startswith("ga:"):
+        r = ga.run_policy_ga(ctx.window, seed, {
+            **GA_VARIANTS[m[3:]], **spec.get("ga_params", {})}, ctx=ctx)
+        x, n_evals = r["best_x"], r["n_evals"]
+        h = r["history"]
+        curve = (h["evals"].to_numpy(), h["best"].to_numpy())
+        extra = {"n_genes": r["n_genes"], "gens": len(h) - 1,
+                 "best_fitness": r["best_fitness"]}
+    else:
+        obj = _Obj(ctx, int(spec.get("budget", BUDGET)))
+        rng = np.random.default_rng(1000 + seed)
+        try:
+            if m == "hill":
+                _hill(obj, base_x, rng)
+            elif m == "spsa":
+                _spsa(obj, base_x, rng)
+            elif m == "powell":
+                _powell(obj, base_x)
+            else:
+                raise ValueError(m)
+        except _Budget:
+            pass
+        x, n_evals = obj.best_x, obj.n
+        curve = (np.arange(1, len(obj.curve) + 1), np.array(obj.curve))
+    res = _finish(ctx, x)
+    res.update({"setting": spec["setting"], "method": m,
+                "window": spec["window"], "seed": seed, "n_evals": n_evals,
+                "base_opt": base_opt, "curve": curve,
+                "secs": time.perf_counter() - t0, **extra})
+    if m == "tuned_shared":
+        res["shared_z"], res["shared_cover"] = float(x[0]), float(x[ctx.N])
     return res
 
 
-NUM_KINDS = {"lbfgsb_default": "L-BFGS-B (eps 1e-8)",
-             "lbfgsb_eps05": "L-BFGS-B (eps 0.05)",
-             "neldermead": "Nelder-Mead", "powell": "Powell", "spsa": "SPSA"}
+def job_key(spec: dict) -> tuple:
+    return (spec["setting"], spec["method"], spec["window"], spec["seed"])
 
 
-def numeric_jobs() -> dict:
-    jobs = {}
-    for kind in NUM_KINDS:
-        for start, seed in (("rand", 1), ("rand", 2), ("rand", 3),
-                            ("base", 0)):
-            jobs[("n7c", kind, start, seed)] = (_numeric_job, {
-                "kind": kind, "start": start, "seed": seed,
-                "budget": BUDGET})
-    return jobs
+def _load_cache() -> dict:
+    if CACHE.exists():
+        with open(CACHE, "rb") as f:
+            return pickle.load(f)
+    return {}
 
 
-def run_compute_7c(workers: int = 12) -> None:
-    jobs = numeric_jobs()
-    # timing of one evaluation, then the worst-case estimate
-    ctx = ga.GAContext(1)
-    x = ga.baseline_genes(ctx)
-    t = time.perf_counter()
-    for _ in range(10):
-        ga.policy_run(ctx, x, ctx.opt)
-    per = (time.perf_counter() - t) / 10
-    print(f"one evaluation = {per * 1000:.0f} ms standalone; {len(jobs)} runs "
-          f"x <= {BUDGET} evaluations -> worst case "
-          f"{len(jobs) * BUDGET * per / workers / 60 * 2.5:.0f} min on "
-          f"{workers} workers (contention factor 2.5; early stops shorten "
-          "it)", flush=True)
-    _run_pool(jobs, workers, "7c numerical methods")
+def run_pool(specs: list[dict], workers: int, label: str) -> None:
+    cache = _load_cache()
+    todo = [s for s in specs if job_key(s) not in cache]
+    print(f"{label}: {len(specs)} jobs, {len(todo)} not cached; budget "
+          f"{BUDGET} evaluations per search run", flush=True)
+    if not todo:
+        return
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(run_job, s): s for s in todo}
+        for i, f in enumerate(as_completed(futs), 1):
+            cache[job_key(futs[f])] = f.result()
+            with open(CACHE, "wb") as fh:
+                pickle.dump(cache, fh)
+            print(f"  [{i}/{len(todo)}] {job_key(futs[f])} done "
+                  f"({time.perf_counter() - t0:.0f}s)", flush=True)
 
 
-def newsvendor_genes(ctx: ga.GAContext) -> tuple[np.ndarray, np.ndarray]:
-    """Per-series newsvendor z_i = Phi^-1(CR), cover_i = 2.
+# ====================================================== job lists (phases)
+def main_specs() -> list[dict]:
+    specs = []
+    for w in WINDOWS:
+        for m in ("rule_z_fixed", "tuned_shared"):
+            specs.append({"setting": "main", "method": m, "window": w,
+                          "seed": 0})
+        for v in MAIN_VARIANTS:
+            for s in ga_seeds(w):
+                specs.append({"setting": "main", "method": f"ga:{v}",
+                              "window": w, "seed": s})
+        for s in (1, 2, 3):
+            for m in ("hill", "spsa"):
+                specs.append({"setting": "main", "method": m, "window": w,
+                              "seed": s})
+        specs.append({"setting": "main", "method": "powell", "window": w,
+                      "seed": 0})
+    return specs
 
-    underage cu = stockout cost per lost unit (margin + goodwill);
-    overage  co = holding x expected carry + spoilage x P(expiry), with the
-    crude approximation: a surplus unit waits shelf_life/2 days on average
-    and expires with probability 1/shelf_life (shorter life, higher risk).
-    CR = cu / (cu + co); z_i clipped to [0, 3]."""
-    c = ctx.costs
-    cu = c.stockout
-    co = c.holding * c.shelf_life / 2 + c.spoilage / c.shelf_life
-    cr = cu / (cu + co)
-    z = np.clip(stats.norm.ppf(cr), 0.0, 3.0)
-    return np.concatenate([z, np.full(ctx.N, 2.0)]), cr
+
+def extra_specs() -> list[dict]:
+    """Extra experiment (optional step 7): GA dept seeded with tuned_shared,
+    same seeds and budget as the other variants."""
+    return [{"setting": "main", "method": f"ga:{v}", "window": w, "seed": s}
+            for v in EXTRA_VARIANTS for w in WINDOWS for s in ga_seeds(w)]
 
 
-def landscape_slice(ctx: ga.GAContext) -> pd.DataFrame:
-    """Cost along z of one FOODS_3 series (others at the baseline)."""
-    series = [tuple(v.split("|")) for v in ctx.win["series"]]
-    idx = [i for i, (it, _) in enumerate(series) if it.startswith("FOODS_3")]
-    j = idx[int(np.argmax(ctx.forecast[idx].mean(1)))]
+def joint_ga_variants(final_variant: str) -> list[str]:
+    """GA variants run under the Task-8 settings: the final one plus the
+    dept and item variants."""
+    return list(dict.fromkeys([final_variant, "dept", "item"]))
+
+
+def joint_specs(final_variant: str) -> list[dict]:
+    specs = []
+    for setting in ("store_delivery", "budget1.2"):
+        for w in JOINT_WINDOWS:
+            for m in ("rule_z_fixed", "tuned_shared"):
+                specs.append({"setting": setting, "method": m, "window": w,
+                              "seed": 0})
+            for s in (1, 2, 3):
+                for m in ([f"ga:{v}" for v in joint_ga_variants(final_variant)]
+                          + ["hill", "spsa"]):
+                    specs.append({"setting": setting, "method": m,
+                                  "window": w, "seed": s})
+            specs.append({"setting": setting, "method": "powell",
+                          "window": w, "seed": 0})
+    return specs
+
+
+# ============================================================== analysis
+def baseline_evals() -> dict[str, int]:
+    """Simulations (opt-scenario sets) used by the grid-searched baselines:
+    rule_z_fixed = its z grid (window 1, reused for all windows),
+    tuned_shared = z grid x cover grid per window."""
+    c = bl.load_baseline_config()
+    g = c["tuned_shared"]
+    n = lambda d: len(np.arange(d["start"], d["stop"] + 1e-9,  # noqa: E731
+                                d["step"]))
+    return {"rule_z_fixed": len(c["z_grid"]),
+            "tuned_shared": n(g["z_grid"]) * n(g["cover_grid"])}
+
+
+def runs_table(cache: dict) -> pd.DataFrame:
+    be = baseline_evals()
     rows = []
-    for zz in np.linspace(0, 3, 601):
-        x = ga.baseline_genes(ctx)
-        x[j] = zz
-        r = ga.policy_run(ctx, x, ctx.opt)
-        rows.append({"series": f"{series[j][0]}|{series[j][1]}", "z": zz,
-                     "cost": r["mean_total_cost"],
-                     **{k: v for k, v in r["cost_breakdown"].items()}})
+    for (setting, m, w, s), r in cache.items():
+        bd = r["actual_breakdown"]
+        rows.append({
+            "setting": setting, "method": m, "window": w, "seed": s,
+            "n_genes": r.get("n_genes", np.nan),
+            "evals": be.get(m, r["n_evals"]),
+            "opt_cost": r["opt_cost"],
+            "in_sample_scenario_cost": r["eval_cost"],
+            "eval_p5": r["eval_p5"], "eval_p95": r["eval_p95"],
+            "eval_fill": r["eval_fill"], "actual_cost": r["actual_cost"],
+            "actual_fill": r["actual_fill"],
+            "actual_fixed": bd["fixed"], "actual_holding": bd["holding"],
+            "actual_stockout": bd["stockout"],
+            "actual_spoilage": bd["spoilage"],
+            "actual_purchase": r["actual_purchase"],
+            "secs": r["secs"]})
+    return pd.DataFrame(rows).sort_values(
+        ["setting", "method", "window", "seed"]).reset_index(drop=True)
+
+
+def select_final_variant(runs: pd.DataFrame) -> tuple[str, pd.DataFrame]:
+    """Final GA variant from OPT and EVAL scenario cost only (never actual
+    demand): the variant with the lowest eval-scenario cost, averaged over
+    seeds and then windows (setting 'main'); a variant within 0.25% of the
+    best is replaced by the one with fewer genes (Occam). Ties among
+    equally small chromosomes go to the lower eval cost."""
+    g = runs[(runs.setting == "main") & runs.method.str.startswith("ga:")]
+    per = (g.groupby(["method", "window"])[["opt_cost",
+                                            "in_sample_scenario_cost"]]
+           .mean().groupby("method").mean())
+    per["variant"] = [m[3:] for m in per.index]
+    per["n_genes"] = per["variant"].map(N_GENES)
+    best = per["in_sample_scenario_cost"].min()
+    ok = per[per["in_sample_scenario_cost"] <= best * 1.0025]
+    pick = ok.sort_values(["n_genes", "in_sample_scenario_cost"]).iloc[0]
+    per["selected"] = per["variant"] == pick["variant"]
+    return str(pick["variant"]), per.reset_index().rename(
+        columns={"method": "method_id"})
+
+
+def posthoc_rules(runs: pd.DataFrame) -> pd.DataFrame:
+    """POST-HOC sensitivity check (not the selection): which variant other
+    candidate rules would have picked. The selection is
+    `select_final_variant`, fixed before any actual-demand result was
+    seen."""
+    final, per = select_final_variant(runs)
+    g = runs[(runs.setting == "main") & runs.method.str.startswith("ga:")]
+    act = (g.groupby(["method", "window"])["actual_cost"].mean()
+           .groupby("method").mean())
+    per = per.set_index("method_id")
+    per["actual_cost"] = act
+    by = lambda c: per.sort_values([c, "n_genes"]).iloc[0]  # noqa: E731
+    fewest = per.sort_values(["n_genes", "in_sample_scenario_cost"]).iloc[0]
+    rows = [("pre-coded rule (used): lowest eval cost, 0.25% Occam", final),
+            ("lowest eval-scenario cost (no Occam)",
+             by("in_sample_scenario_cost")["variant"]),
+            ("lowest opt-scenario cost", by("opt_cost")["variant"]),
+            ("fewest genes (ties: lowest eval cost)", fewest["variant"]),
+            ("lowest ACTUAL cost (hindsight; not a usable rule)",
+             by("actual_cost")["variant"])]
+    out = pd.DataFrame(rows, columns=["rule", "picks"])
+    out["actual_cost_mean_per_window_of_pick"] = [
+        per.set_index("variant").loc[v, "actual_cost"] for v in out.picks]
+    return out
+
+
+def calibration_table() -> pd.DataFrame:
+    """Scenario calibration against the ACTUAL test demand (diagnostic only;
+    nothing is tuned on it). Per window and pool (opt / eval): share of the
+    N x 7 actual values inside the scenarios' 5-95% band, below and above
+    it, mean (scenario mean - actual), mean band width and scenario std;
+    and the mean / std of the pool's residuals against the mean / std of
+    the test-period forecast errors (actual - forecast)."""
+    cfg = scn.load_config()
+    pool = pd.read_parquet(bl.RESIDUAL_PATH)
+    pool["source"] = pool["source"].astype(str)
+    rows = []
+    for w in list(WINDOWS) + ["all"]:
+        ws = WINDOWS if w == "all" else (w,)
+        ctxs = [ga.GAContext(k) for k in ws]
+        act = np.concatenate([c.actual for c in ctxs], 1).astype(float)
+        fc = np.concatenate([c.forecast for c in ctxs], 1)
+        err = act - fc
+        for role, attr in (("opt", "opt"), ("eval", "ev")):
+            sc = np.concatenate([getattr(c, attr) for c in ctxs], 2)
+            lo, hi = np.percentile(sc, [5, 95], axis=0)
+            src = scn.pool_sources(role, cfg=cfg)
+            pr = pool if src is None else pool[pool.source.isin(src)]
+            rows.append({
+                "window": w, "pool": role,
+                "sources": ",".join(src) if src else "all",
+                "coverage_90_pct": 100 * float(((act >= lo) & (act <= hi))
+                                               .mean()),
+                "below_band_pct": 100 * float((act < lo).mean()),
+                "above_band_pct": 100 * float((act > hi).mean()),
+                "scenario_mean_minus_actual": float((sc.mean(0) - act)
+                                                    .mean()),
+                "mean_band_width": float((hi - lo).mean()),
+                "scenario_std": float(sc.std(0).mean()),
+                "pool_resid_mean": float(pr.residual.mean()),
+                "pool_resid_std": float(pr.residual.std()),
+                "test_error_mean": float(err.mean()),
+                "test_error_std": float(err.std()),
+                "rms_scenario_minus_forecast": float(np.sqrt(
+                    ((sc - fc[None]) ** 2).mean((0, 2))).mean()),
+                "rms_actual_minus_forecast": float(np.sqrt(
+                    ((act - fc) ** 2).mean(1)).mean()),
+                "median_series_width_ratio": float(np.median(
+                    np.sqrt(((sc - fc[None]) ** 2).mean((0, 2)))
+                    / np.maximum(np.sqrt(((act - fc) ** 2).mean(1)), 0.1))),
+                "zero_share_scenarios_pct": 100 * float((sc == 0).mean()),
+                "zero_share_actual_pct": 100 * float((act == 0).mean()),
+                "mean_actual": float(act.mean()),
+                "mean_forecast": float(fc.mean())})
     return pd.DataFrame(rows)
 
 
-def fig_landscape(sl: pd.DataFrame, grad: dict, path: Path) -> None:
-    plt = _style()
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-    coarse = sl.iloc[::10]                               # 61 steps, 0..3
-    ax = axes[0]
-    ax.plot(coarse["z"], coarse["cost"], "o-", color="#257de0", ms=4, lw=1.2)
-    ax.set_xlabel(f"z of {sl['series'].iloc[0]} (other genes at baseline)")
-    ax.set_ylabel("mean cost, 200 opt scenarios")
-    ax.set_title("61 steps, z in [0, 3]")
-    ax = axes[1]
-    ax.plot(sl["z"], sl["cost"], color="#257de0", lw=1)
-    lo = float(sl.loc[sl["cost"].idxmin(), "z"])
-    ax.set_xlim(max(0, lo - 0.3), min(3, lo + 0.3))
-    ax.set_xlabel("z (zoom around the minimum, 601 steps over [0, 3])")
-    ax.set_title("Fine resolution: step-shaped?")
-    ax.text(0.02, 0.95, f"finite-difference gradient at baseline, all 60 "
-            f"genes:\n eps 1e-8: {grad['zero_1e-8']:.0%} exactly zero\n "
-            f"eps 0.05: {grad['zero_0.05']:.0%} exactly zero",
-            transform=ax.transAxes, va="top", fontsize=8, color=INK2)
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def fig_numeric(ref: dict, num: dict, nv: tuple, base_opt: float,
-                path: Path) -> None:
-    """Convergence of numerical methods (mean of 3 random starts, band =
-    min-max) with the tuned GA and the best hill climber for reference."""
-    plt = _style()
-    colors = {"GA tuned": "#00b894",
-              "(1+1) hill climber, from baseline": "#257de0",
-              "L-BFGS-B (eps 1e-8)": "#f47230",
-              "L-BFGS-B (eps 0.05)": "#ec4647", "Nelder-Mead": "#f2a600",
-              "Powell": "#6a4ce2", "SPSA": "#ee7fac"}
-    fig, ax = plt.subplots(figsize=(8.8, 5))
-    grid = np.linspace(1, BUDGET, 400)
-    ends = []
-    for name, cs in {**ref, **num}.items():
-        ys = np.array([np.interp(grid, cx, cy, right=cy[-1])
-                       for cx, cy in cs])
-        m = ys.mean(0)
-        ax.plot(grid, m, color=colors[name], lw=2.2 if name in ref else 1.8,
-                ls="--" if name in ref else "-")
-        ax.fill_between(grid, ys.min(0), ys.max(0), color=colors[name],
-                        alpha=0.12, lw=0)
-        ends.append((m[-1], name))
-    ax.axhline(base_opt, color="#888888", ls="--", lw=1)
-    ax.text(BUDGET * 0.55, base_opt + 1.5, f"tuned baseline {base_opt:.1f}",
-            fontsize=8, color=INK2)
-    ax.plot([1], [nv[0]], "D", color=INK, ms=7)
-    ax.annotate(f"newsvendor z (1 evaluation): {nv[0]:.1f}", (1, nv[0]),
-                xytext=(120, nv[0] + 6), fontsize=8, color=INK)
-    ends.sort()
-    gap = 0.03 * (base_opt * 1.3 - min(e for e, _ in ends))
-    placed = []
-    for y, name in ends:
-        yl = y if not placed else max(y, placed[-1] + gap)
-        placed.append(yl)
-        ax.annotate(name, (BUDGET, y), xytext=(BUDGET * 1.02, yl),
-                    fontsize=7.5, va="center", color=INK,
-                    arrowprops={"arrowstyle": "-", "color": "#bbbbbb",
-                                "lw": 0.6})
-    ax.set_xlim(0, BUDGET * 1.42)
-    ax.set_ylim(top=base_opt * 1.3)
-    ax.set_xlabel("fitness evaluations (200 opt scenarios each)")
-    ax.set_ylabel("best cost so far")
-    ax.set_title("Numerical methods, window 1 (mean of 3 random starts; "
-                 "dashed = reference)")
-    fig.tight_layout()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
-
-
-def analyse_7c() -> None:
-    """Rows into method_comparison*.csv, convergence figure, landscape."""
-    cache = _load_cache()
-    ctx = ga.GAContext(1)
-    base_opt = float(pd.read_csv(RESULTS / "method_comparison.csv")
-                     ["baseline_opt_cost"].iloc[0])
-    old = pd.read_csv(RESULTS / "method_comparison.csv")
-    old = old[~old["method"].str.contains(
-        "L-BFGS|Nelder|Powell|SPSA|Newsvendor")]
+def cost_rank_table(cache: dict, methods: list[str]) -> pd.DataFrame:
+    """Where the ACTUAL-demand cost falls in the eval-scenario cost
+    distribution of the same policy (percentile rank; ~50 if the actual
+    week looks like a typical scenario)."""
     rows = []
-    xnv, cr = newsvendor_genes(ctx)
-    nv_opt = ga.policy_run(ctx, xnv, ctx.opt)["mean_total_cost"]
-    nv = summarize(ctx, xnv)
-    rows.append({"setting": "default", "method": "Newsvendor (analytical)",
-                 "seed": 0, "evaluations": 1, **nv,
-                 "evals_to_baseline": 1.0 if nv_opt <= base_opt else np.nan,
-                 "evals_to_5pct_better": 1.0 if nv_opt <= 0.95 * base_opt
-                 else np.nan, "baseline_opt_cost": base_opt,
-                 "memetic_evals": 0})
-    stops = []
-    for key, r in cache.items():
-        if key[0] != "n7c":
-            continue
-        _, kind, start, seed = key
-        label = NUM_KINDS[kind] + (", random starts" if start == "rand"
-                                   else ", baseline start")
-        rows.append({"setting": "default", "method": label, "seed": seed,
-                     "evaluations": r["n_evals"], "opt_cost": r["opt_cost"],
-                     "eval_cost": r["eval_cost"], "eval_fill": r["eval_fill"],
-                     "eval_purchase_spend": r["eval_purchase_spend"],
-                     "evals_to_baseline": r["evals_to_baseline"],
-                     "evals_to_5pct_better": r["evals_to_5pct_better"],
-                     "baseline_opt_cost": base_opt, "memetic_evals": 0})
-        stops.append({"method": NUM_KINDS[kind], "start": start,
-                      "seed": seed, "evaluations": r["n_evals"],
-                      "stop_reason": r["stop"], "iterations": r.get("nit", np.nan),
-                      "grad_inf_norm": r.get("grad_inf_norm", np.nan),
-                      "opt_cost": r["opt_cost"]})
-    pd.DataFrame(stops).to_csv(RESULTS / "numeric_stop_reasons.csv",
-                               index=False)
-    df = pd.concat([old, pd.DataFrame(rows)], ignore_index=True)
-    df.to_csv(RESULTS / "method_comparison.csv", index=False)
-    (df.groupby(["setting", "method"], sort=False)
-     .agg(opt_cost_mean=("opt_cost", "mean"), opt_cost_std=("opt_cost", "std"),
-          eval_cost_mean=("eval_cost", "mean"),
-          eval_cost_std=("eval_cost", "std"),
-          eval_fill_mean=("eval_fill", "mean"),
-          evals_used_mean=("evaluations", "mean"),
-          evals_to_baseline_mean=("evals_to_baseline", "mean"),
-          evals_to_5pct_better_mean=("evals_to_5pct_better", "mean"),
-          n_reached_5pct=("evals_to_5pct_better",
-                          lambda v: int(v.notna().sum())),
-          runs=("seed", "count"), baseline_opt_cost=("baseline_opt_cost",
-                                                     "first"))
-     .reset_index().to_csv(RESULTS / "method_comparison_summary.csv",
-                           index=False))
-
-    # convergence figure
-    best, _ = best_tuning(cache)
-    ref = {"GA tuned": [(cache[("tune", *best, s)]["curve_x"],
-                         cache[("tune", *best, s)]["curve_y"])
-                        for s in (1, 2, 3)],
-           "(1+1) hill climber, from baseline": [
-               (cache[("method", "hill_base", s)]["curve_x"],
-                cache[("method", "hill_base", s)]["curve_y"])
-               for s in (1, 2, 3)]}
-    num = {NUM_KINDS[k]: [(cache[("n7c", k, "rand", s)]["curve_x"],
-                           cache[("n7c", k, "rand", s)]["curve_y"])
-                          for s in (1, 2, 3)] for k in NUM_KINDS}
-    fig_numeric(ref, num, (nv_opt,), base_opt, FIG / "numeric_convergence.png")
-
-    # landscape slice + finite-difference gradient diagnostics
-    sl = landscape_slice(ctx)
-    sl.to_csv(RESULTS / "landscape_slice.csv", index=False)
-    x0 = ga.baseline_genes(ctx)
-    f0 = ga.policy_run(ctx, x0, ctx.opt)["mean_total_cost"]
-    grad = {}
-    for eps, tag in ((1e-8, "1e-8"), (0.05, "0.05")):
-        g = np.empty(len(x0))
-        for i in range(len(x0)):
-            x = x0.copy()
-            x[i] += eps
-            g[i] = (ga.policy_run(ctx, x, ctx.opt)["mean_total_cost"]
-                    - f0) / eps
-        grad[f"zero_{tag}"] = float((g == 0).mean())
-        grad[f"maxabs_{tag}"] = float(np.abs(g).max())
-    pd.DataFrame([grad]).to_csv(RESULTS / "landscape_gradient_check.csv",
-                                index=False)
-    fig_landscape(sl, grad, FIG / "landscape_slice.png")
-    print("7c analysis done; newsvendor opt cost", round(nv_opt, 2),
-          "z range", xnv[:ctx.N].min().round(2), xnv[:ctx.N].max().round(2),
-          grad)
+    for m in methods:
+        for w in WINDOWS:
+            r = best_by_opt(cache, "main", m, w)
+            e = r["eval_scn"].astype(float)
+            rows.append({"method": m, "window": w,
+                         "eval_mean": e.mean(),
+                         "eval_p5": np.percentile(e, 5),
+                         "eval_p95": np.percentile(e, 95),
+                         "actual_cost": r["actual_cost"],
+                         "actual_percentile_in_eval": 100 * float(
+                             (e < r["actual_cost"]).mean())})
+    return pd.DataFrame(rows)
 
 
-def _section_7b(msall: pd.DataFrame) -> list[str]:
-    """Report section for stage 7b (GA tuning, memetic GA, budget 1.2)."""
-    tune = pd.read_csv(RESULTS / "ga_tuning.csv")
-    alt = pd.read_csv(RESULTS / "ga_population_alternatives.csv")
-    mc = pd.read_csv(RESULTS / "method_comparison.csv")
-    L = ["## 2b. GA tuning and memetic GA (window 1; 5860-evaluation "
-         "budget; 3 seeds; opt cost on the 200 optimisation scenarios)", "",
-         "GA tuning: population {20, 40} x polynomial-mutation per-gene "
-         "probability {1/60, 5/60} x SBX eta {5, 15}; every run stops at the "
-         "budget (5852-5854 evaluations). The best mean opt cost is "
-         "selected.", "",
-         "| Population | Mutation/gene | SBX eta | opt cost mean +/- std | "
-         "eval cost | selected |", "|---|---|---|---|---|---|"]
-    for r in tune.itertuples():
-        L.append(f"| {r.population} | {r.mutation_per_gene} | {r.sbx_eta} | "
-                 f"{r.opt_cost_mean:.1f} +/- {r.opt_cost_std:.1f} | "
-                 f"{r.eval_cost_mean:.1f} | {'yes' if r.selected else ''} |")
-    L += ["", "Memetic GA = the tuned GA plus a (1+1) hill climb of the 2 "
-          "best individuals every 10 generations (23 evaluations each, "
-          "598 evaluations = 10.2% of the budget, counted in the 5844 "
-          "total).", "",
-          "| Setting | Method | opt cost | eval cost | evals to 5% better "
-          "than baseline |", "|---|---|---|---|---|"]
-    keep = ["(1+1) hill climber, from baseline",
-            "(1+1) hill climber, random start", "GA",
-            "GA tuned", "Memetic GA", "GA tuned, unseeded start"]
-    for r in msall.itertuples():
-        if not any(r.method.startswith(k) for k in keep):
-            continue
-        e5 = ("never" if r.n_reached_5pct == 0
-              else f"{r.evals_to_5pct_better_mean:.0f}")
-        setting = "default" if r.setting == "default" else "budget ratio 1.2"
-        base = (f" (baseline {r.baseline_opt_cost:.1f})"
-                if r.method.startswith("(1+1) hill climber, from") else "")
-        L.append(f"| {setting}{base} | {r.method} | {r.opt_cost_mean:.1f} "
-                 f"+/- {r.opt_cost_std:.1f} | {r.eval_cost_mean:.1f} +/- "
-                 f"{r.eval_cost_std:.1f} | {e5} |")
-    ga_alt = alt[alt["method"].isin(["GA tuned", "Memetic GA"])]
-    hc = mc[(mc["setting"] == "default")
-            & (mc["method"] == "(1+1) hill climber, from baseline")]
-    L += ["", "**When and why local search competes, and what the GA adds**",
-          "",
-          "At the default setting the (1+1) hill climber started from the "
-          "baseline is still the best method: every one of its 3 seeds "
-          f"({hc['opt_cost'].min():.1f}-{hc['opt_cost'].max():.1f}) beats "
-          "every tuned-GA and memetic-GA seed (159.6-165.0). Tuning helped "
-          "the GA (166.8 -> 162.4) but the top three configurations are "
-          "within 0.9 cost units, less than their seed std (1.4-3.0), so the "
-          "choice among them is not significant. The memetic step did not "
-          "help at the default setting (161.9 vs 162.4, within noise). The "
-          "plausible reason (not tested separately) is that the cost "
-          "surface around the tuned baseline is smooth, so small "
-          "coordinated steps on 60 parameters keep improving it, and "
-          "local search spends every evaluation on exploiting that, while "
-          "the GA also pays for population diversity.", "",
-          "With a tighter budget constraint (daily_budget_ratio 1.2; "
-          "series interact more through the shared store budget) the "
-          "ranking is no longer clear: hill climber 241.2 +/- 7.2, tuned GA "
-          "240.5 +/- 2.3, memetic GA 238.7 +/- 11.8 (seed ranges overlap; "
-          "3 seeds cannot separate them). Two differences are visible: the "
-          "plain GA has the smallest seed spread, and the hill climber "
-          "started from a random point (250.8) is clearly worse than the "
-          "GA's, whose population was seeded from the baseline (a not "
-          "like-for-like comparison; an unseeded GA was run only at the "
-          "default setting). The memetic GA found the single best run "
-          "(226.7) and also the worst (250.3).", "",
-          "What the GA adds, as far as these runs show: (a) Less reliance "
-          "on a good start: the tuned GA without seeding reaches "
-          "164.7 +/- 0.4 vs 162.4 with it, i.e. it loses little; but at "
-          "the default setting the random-start hill climber (161.2) is "
-          "still better than the unseeded GA. (b) Alternative plans: the "
-          f"final populations contain {int(ga_alt.n_distinct_within_2pct.min())}"
-          f"-{int(ga_alt.n_distinct_within_2pct.max())} distinct plans "
-          "within 2% of the best, but they differ from it by only "
-          f"{ga_alt.mean_abs_gene_diff_of_those.min():.2f}-"
-          f"{ga_alt.mean_abs_gene_diff_of_those.max():.2f} per gene "
-          "(a converged cluster of minor variants, not different plans); "
-          "independent hill-climber runs ended at plans about 0.32 per "
-          "gene apart at similar cost (155.8-157.8), so restarts, not the "
-          "GA population, gave the real alternatives here. (c) "
-          "Robustness: the GA's seed std is lower than the hill "
-          "climber's only in the tight-budget setting (2.3 vs 7.2); at "
-          "the default setting it is higher (2.4 vs 1.1).", "",
-          "Conclusion: on this problem the GA is competitive, not "
-          "superior. A simple local search from a good start is cheaper "
-          "and better at the default setting, and the evidence for a GA "
-          "advantage under tighter constraints is within seed noise (3 "
-          "seeds, one window)."]
-    return L + [""]
+def best_by_opt(cache: dict, setting: str, method: str, w: int) -> dict:
+    """Run of a method in a window with the lowest OPT cost (selection never
+    looks at actual demand)."""
+    rs = [r for (st, m, ww, s), r in cache.items()
+          if st == setting and m == method and ww == w]
+    return min(rs, key=lambda r: r["opt_cost"])
 
 
-def _section_7c(msall: pd.DataFrame) -> list[str]:
-    """Report section 2c: numerical / classical optimisation methods."""
-    st = pd.read_csv(RESULTS / "numeric_stop_reasons.csv")
-    d = msall[msall["setting"] == "default"].set_index("method")
-    order = ["Newsvendor (analytical)",
-             "L-BFGS-B (eps 1e-8), random starts",
-             "L-BFGS-B (eps 1e-8), baseline start",
-             "L-BFGS-B (eps 0.05), random starts",
-             "L-BFGS-B (eps 0.05), baseline start",
-             "Nelder-Mead, random starts", "Nelder-Mead, baseline start",
-             "Powell, random starts", "Powell, baseline start",
-             "SPSA, random starts", "SPSA, baseline start",
-             "(1+1) hill climber, from baseline",
-             "GA tuned (pop 40, mut 5/60, SBX eta 5)", "Memetic GA"]
-    L = ["## 2c. Numerical methods (window 1; same 60 genes, 200 opt "
-         "scenarios, budget 5860 evaluations; random starts = 3 seeds, plus "
-         "one run from the baseline)", "",
-         "| Method | opt cost | eval cost | evaluations used | evals to 5% "
-         "better than baseline | stopped because |",
-         "|---|---|---|---|---|---|"]
-    stop = {"L-BFGS-B (eps 1e-8)": "gradient exactly 0 -> converged at the "
-            "start (61 evaluations)",
-            "L-BFGS-B (eps 0.05)": "line-search failure (ABNORMAL) in 2 of 3 "
-            "random starts, budget in the others",
-            "Nelder-Mead": "budget exhausted", "Powell": "converged "
-            "(4-5 iterations)", "SPSA": "budget exhausted"}
-    for m in order:
-        if m not in d.index:
-            continue
-        r = d.loc[m]
-        sd = "" if np.isnan(r.opt_cost_std) else f" +/- {r.opt_cost_std:.1f}"
-        se = "" if np.isnan(r.eval_cost_std) else f" +/- {r.eval_cost_std:.1f}"
-        e5 = ("never" if r.n_reached_5pct == 0
-              else f"{r.evals_to_5pct_better_mean:.0f}")
-        why = next((v for k, v in stop.items() if m.startswith(k)), "")
-        if "baseline start" in m and why.startswith("gradient"):
-            why = "gradient exactly 0 at the baseline (61 evaluations)"
-        if m == "L-BFGS-B (eps 0.05), baseline start":
-            why = "budget exhausted"
-        L.append(f"| {m} | {r.opt_cost_mean:.1f}{sd} | "
-                 f"{r.eval_cost_mean:.1f}{se} | {r.evals_used_mean:.0f} | "
-                 f"{e5} | {why} |")
-    L += ["", "Newsvendor: z_i = Phi^-1(CR), CR = underage / (underage + "
-          "overage); underage = stockout cost per unit; overage = holding "
-          "x (shelf life / 2) + spoilage cost / shelf life (crude "
-          "approximation: a surplus unit waits half its shelf life and "
-          "expires with probability 1/shelf life); cover = 2. It gives z "
-          "between 0.77 and 1.30. SPSA: gains a_k = a/(k+1+A)^0.602, "
-          "c_k = 0.1/(k+1)^0.101 on [0,1]-scaled genes, a set from 5 "
-          "initial gradient estimates (counted); the best evaluated point "
-          "is reported. Nelder-Mead uses scipy's adaptive variant; all "
-          "scipy methods use default tolerances, bounds, and the budget "
-          "enforced in the objective. The 20 runs took about 29 minutes "
-          "(more than the 11-14 minutes estimated before the run, because "
-          "evaluations are slower when 12 workers run at once).", "",
-          "**Interpretation**",
-          "- The analytical newsvendor answer (189.3 opt, 187.6 eval, 1 "
-          "evaluation) is only 1.5% better than the tuned baseline (192.1; "
-          "187.6 eval): safety stock alone is a small part of the gain, "
-          "the rest comes from per-series cover and order timing, which "
-          "the formula ignores (fixed cost, shared budget).",
-          "- Gradient-based search fails on this objective: the "
-          "finite-difference gradient at eps 1e-8 is exactly zero in all 60 "
-          "genes (demand and orders are whole numbers, so the cost is "
-          "piecewise constant), so L-BFGS-B stops after 61 evaluations at "
-          "its start point. With eps 0.05 the gradient is informative "
-          "(5% zeros) but the staircase breaks the line search "
-          "(ABNORMAL stop in 2 of 3 random starts; the staircase is the "
-          "likely cause, not tested separately): 192.5 +/- 6.2, no "
-          "better than the baseline. The landscape slice "
-          "(landscape_slice.png) is a rugged staircase with jumps of 1-3 "
-          "cost units on a range of about 6.5.",
-          "- Derivative-free: Powell converges in about 5000 evaluations "
-          "to 162.0 +/- 0.6, the same as the tuned GA (162.4) and memetic "
-          "GA (161.9); Nelder-Mead does not work in 60 dimensions "
-          "(238.9 +/- 11.0 from random starts, 187.6 from the baseline).",
-          "- SPSA is the best random-start numerical method: 159.7 +/- 0.6 "
-          "(eval 161.4), about 2.7 below the tuned GA on average and the "
-          "fastest to reach 5% better than the baseline (about 290 "
-          "evaluations); but the seed ranges overlap (SPSA 158.9-160.1, "
-          "tuned GA 159.6-164.1), and the (1+1) hill climber from the "
-          "baseline (155.8-157.8) is still better than every numerical "
-          "method.",
-          "- Gradient-based and analytical methods fail on this "
-          "piecewise-constant, simulation-based objective. The GA is "
-          "competitive with the best derivative-free methods (SPSA, "
-          "Powell, local search), though not uniquely superior on this "
-          "smooth policy encoding. Its advantage is robustness from a "
-          "population, which matters more as constraints couple the "
-          "series.", ""]
-
-    return L
+def actual_table(cache: dict, setting: str, methods: list[str]
+                 ) -> pd.DataFrame:
+    """Actual-demand cost per window; search methods = best run by opt cost
+    (plus the seed mean in `total_seedmean`)."""
+    rows = []
+    for m in methods:
+        row = {"method": m}
+        means = []
+        for w in WINDOWS:
+            try:
+                row[f"w{w}"] = best_by_opt(cache, setting, m, w)["actual_cost"]
+                rs = [r["actual_cost"] for (st, mm, ww, s), r in cache.items()
+                      if st == setting and mm == m and ww == w]
+                means.append(np.mean(rs))
+            except ValueError:
+                row[f"w{w}"] = np.nan
+                means.append(np.nan)
+        row["total"] = np.nansum([row[f"w{w}"] for w in WINDOWS])
+        row["total_seedmean"] = np.nansum(means)
+        be = baseline_evals()
+        if m in be:
+            row["evals_per_window"] = be[m]
+            row["runs_per_window"] = 1
+        else:
+            ev = [r["n_evals"] for (st, mm, ww, s), r in cache.items()
+                  if st == setting and mm == m]
+            row["evals_per_window"] = float(np.mean(ev)) if ev else np.nan
+            row["runs_per_window"] = len(ev) / len(WINDOWS)
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
-def write_report() -> Path:
-    """results/experiments_report.md: key numbers (read from the csv files)
-    plus a short interpretation per experiment."""
+def bias_variance_table(runs: pd.DataFrame) -> pd.DataFrame:
+    """Number of genes vs opt / in-sample scenario / actual cost (Task 4)."""
+    g = runs[(runs.setting == "main") & runs.method.str.startswith("ga:")]
+    cols = ["opt_cost", "in_sample_scenario_cost", "actual_cost"]
+    # mean over seeds within a window, then over windows (window 1 has more
+    # seeds; this weights every window equally, as in the selection rule)
+    t = g.groupby(["method", "window"])[cols].mean().groupby("method").mean()
+    ts = g.groupby(["method", "window"])[cols].std().groupby("method").mean()
+    out = pd.DataFrame({"variant": [m[3:] for m in t.index]}, index=t.index)
+    out["n_genes"] = out["variant"].map(N_GENES)
+    for c in cols:
+        out[f"{c}_mean_per_window"] = t[c]
+        out[f"{c}_seed_std"] = ts[c]
+    out["actual_minus_opt_gap"] = (out["actual_cost_mean_per_window"]
+                                   - out["opt_cost_mean_per_window"])
+    sh = runs[(runs.setting == "main") & (runs.method == "tuned_shared")]
+    out = out.sort_values("n_genes", ascending=False).reset_index(drop=True)
+    out.attrs["shared"] = sh[cols].mean().to_dict()
+    return out
+
+
+def stats_tables(cache: dict, final: str) -> pd.DataFrame:
+    """stats_tests.csv: primary actual-demand per-series tests, then the
+    in-sample scenario-level tests."""
+    names = {"rule_z_fixed": "rule_z_fixed", "tuned_shared": "tuned_shared",
+             "hill": "hill", "spsa": "spsa", "powell": "powell"}
+    for v in GA_VARIANTS:
+        if all(any(k[:3] == ("main", f"ga:{v}", w) for k in cache)
+               for w in WINDOWS):
+            names[f"ga_{v}"] = f"ga:{v}"
+    series_cost = {label: np.array([best_by_opt(cache, "main", m, w)
+                                    ["actual_series"] for w in WINDOWS])
+                   for label, m in names.items()}
+    fin = f"ga_{final}"
+    pairs = [(fin, "tuned_shared"), (fin, "rule_z_fixed"),
+             ("tuned_shared", "rule_z_fixed"), ("hill", "tuned_shared"),
+             ("spsa", "tuned_shared"), ("powell", "tuned_shared"),
+             (fin, "hill"), (fin, "spsa"), (fin, "powell")]
+    pairs += [(k, "tuned_shared") for k in names
+              if k.startswith("ga_") and k != fin]
+    stores = [v.split("|")[1] for v in ga.GAContext(1).win["series"]]
+    prim = paired_series_tests(series_cost, pairs, stores=stores)
+    rng = np.random.default_rng(0)
+    rows = []
+    for w in WINDOWS:
+        eva = {k: best_by_opt(cache, "main", m, w)["eval_scn"].astype(float)
+               for k, m in (("ga", f"ga:{final}"), ("shared", "tuned_shared"),
+                            ("rule", "rule_z_fixed"))}
+        rows += [paired_row(w, f"{fin} vs tuned_shared", eva["ga"],
+                            eva["shared"], rng),
+                 paired_row(w, f"{fin} vs rule_z_fixed", eva["ga"],
+                            eva["rule"], rng),
+                 paired_row(w, "tuned_shared vs rule_z_fixed", eva["shared"],
+                            eva["rule"], rng)]
+    return pd.concat([prim, pd.DataFrame(rows)], ignore_index=True)
+
+
+def joint_table(runs: pd.DataFrame, final: str) -> pd.DataFrame:
+    """Mean and seed spread per method for each Task-8 setting (totals over
+    JOINT_WINDOWS) next to the 'main' setting on the same windows and seeds
+    1-3. A method/seed is counted only if it ran in every joint window."""
+    g = runs[runs.setting.isin(["main", "store_delivery", "budget1.2"])
+             & runs.window.isin(JOINT_WINDOWS) & (runs.seed <= 3)]
+    keep = (["rule_z_fixed", "tuned_shared"]
+            + [f"ga:{v}" for v in joint_ga_variants(final)]
+            + ["hill", "spsa", "powell"])
+    g = g[g.method.isin(keep)]
+    grp = g.groupby(["setting", "method", "seed"])
+    tot = grp[["opt_cost", "in_sample_scenario_cost", "actual_cost",
+               "actual_fixed"]].sum()
+    tot = tot[grp["window"].nunique() == len(JOINT_WINDOWS)].reset_index()
+    out = (tot.groupby(["setting", "method"], observed=True)
+           .agg(n_seeds=("seed", "nunique"), opt_mean=("opt_cost", "mean"),
+                scenario_mean=("in_sample_scenario_cost", "mean"),
+                scenario_std=("in_sample_scenario_cost", "std"),
+                actual_mean=("actual_cost", "mean"),
+                actual_std=("actual_cost", "std"),
+                actual_min=("actual_cost", "min"),
+                actual_max=("actual_cost", "max"),
+                fixed_mean=("actual_fixed", "mean")).reset_index())
+    out["method"] = pd.Categorical(out["method"], keep, ordered=True)
+    out["setting"] = pd.Categorical(
+        out["setting"], ["main", "store_delivery", "budget1.2"], ordered=True)
+    out = out.sort_values(["setting", "method"]).reset_index(drop=True)
+    for st in out.setting.unique():
+        m = out.setting == st
+        ref = out[m & (out.method == "tuned_shared")]["scenario_mean"].iloc[0]
+        out.loc[m, "scenario_vs_tuned_shared_pct"] = (
+            100 * (ref - out.loc[m, "scenario_mean"]) / ref)
+        refa = out[m & (out.method == "tuned_shared")]["actual_mean"].iloc[0]
+        out.loc[m, "actual_vs_tuned_shared_pct"] = (
+            100 * (refa - out.loc[m, "actual_mean"]) / refa)
+    out["method"] = out["method"].astype(str)
+    out["setting"] = out["setting"].astype(str)
+    return out
+
+
+def write_policy_params(cache: dict, final: str) -> None:
+    """Per-series parameters of the saved best (by opt cost) policies for the
+    API fast path: results/ga_policy_params_<variant>_w<k>.csv and, for the
+    final variant, results/ga_policy_params_w<k>.csv."""
+    for w in WINDOWS:
+        ctx = make_ctx({"window": w})
+        for v in GA_VARIANTS:
+            x = best_by_opt(cache, "main", f"ga:{v}", w)["x"]
+            t = ga.policy_params_table(ctx, x)
+            t.to_csv(RESULTS / f"ga_policy_params_{v}_w{w}.csv", index=False)
+            if v == final:
+                t.to_csv(RESULTS / f"ga_policy_params_w{w}.csv", index=False)
+
+
+# =============================================================== figures
+C = {"rule_z_fixed": "#8A8A99", "tuned_shared": "#5B8DB8",
+     "ga": "#8C7AB8", "hill": "#5FA37E", "spsa": "#C97B5D",
+     "powell": "#B39B2E"}
+
+
+def make_figures(cache: dict, runs: pd.DataFrame, final: str) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    FIG.mkdir(parents=True, exist_ok=True)
+    plt.rcParams.update({"font.size": 10, "axes.spines.top": False,
+                         "axes.spines.right": False})
+    ms = ["rule_z_fixed", "tuned_shared", f"ga:{final}", "hill", "spsa",
+          "powell"]
+    tab = actual_table(cache, "main", ms)
+    fig, ax = plt.subplots(figsize=(9, 4))
+    wd = 0.13
+    for i, m in enumerate(ms):
+        col = C["ga"] if m.startswith("ga") else C[m]
+        ax.bar(np.arange(5) + (i - 2.5) * wd,
+               [tab.loc[tab.method == m, f"w{w}"].iloc[0] for w in WINDOWS]
+               + [tab.loc[tab.method == m, "total"].iloc[0] / 4],
+               wd, color=col, label=LABEL.get(m, m), edgecolor="white")
+    ax.set_xticks(range(5), [f"window {w}" for w in WINDOWS] + ["mean"])
+    ax.set_ylabel("cost on ACTUAL demand")
+    ax.set_title("Actual-demand cost per window (best run by opt cost)")
+    ax.legend(ncol=6, frameon=False, fontsize=8, loc="upper center",
+              bbox_to_anchor=(0.5, -0.1))
+    fig.tight_layout(); fig.savefig(FIG / "actual_cost_by_window.png", dpi=150,
+                                    bbox_inches="tight")
+    plt.close(fig)
+
+    bv = bias_variance_table(runs)
+    sh = bv.attrs["shared"]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for key, ref, lab, col in (
+            ("opt_cost_mean_per_window", "opt_cost", "opt scenarios",
+             "#5B8DB8"),
+            ("in_sample_scenario_cost_mean_per_window",
+             "in_sample_scenario_cost", "in-sample scenario (eval)",
+             "#5FA37E"),
+            ("actual_cost_mean_per_window", "actual_cost", "actual demand",
+             "#C97B5D")):
+        ax.plot(bv["n_genes"], bv[key], "o-", color=col, label=lab)
+        ax.axhline(sh[ref], color=col, lw=0.8, ls=":")
+    ax.set_xscale("log"); ax.set_xlabel("number of genes (log scale)")
+    ax.set_ylabel("mean cost per window")
+    ax.set_title("Genes vs cost (dotted = tuned_shared)")
+    ax.legend(frameon=False); fig.tight_layout()
+    fig.savefig(FIG / "genes_vs_cost.png", dpi=150); plt.close(fig)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), sharey=True)
+    for ax, w in zip(axes, (1, 2)):
+        for m in ("ga:" + final, "hill", "spsa"):
+            for (st, mm, ww, s), r in cache.items():
+                if st == "main" and mm == m and ww == w and r["curve"]:
+                    ax.plot(*r["curve"], lw=0.9, alpha=0.8,
+                            color=C["ga"] if m.startswith("ga") else C[m])
+        for m in ("tuned_shared", "rule_z_fixed"):
+            ax.axhline(best_by_opt(cache, "main", m, w)["opt_cost"],
+                       color=C[m], ls="--", lw=1)
+        ax.set_title(f"window {w}: opt cost vs evaluations")
+        ax.set_xlabel("evaluations")
+    axes[0].set_ylabel("best opt cost")
+    fig.tight_layout(); fig.savefig(FIG / "convergence.png", dpi=150)
+    plt.close(fig)
+
+    d = np.array([best_by_opt(cache, "main", "tuned_shared", w)
+                  ["actual_series"] - best_by_opt(cache, "main", f"ga:{final}",
+                                                  w)["actual_series"]
+                  for w in WINDOWS])
+    fig, ax = plt.subplots(figsize=(8, 3.6))
+    ax.hist(d.ravel(), bins=30, color=C["ga"], edgecolor="white")
+    ax.axvline(0, color="k", lw=0.8)
+    ax.set_xlabel("tuned_shared cost - GA cost per series and window "
+                  "(actual demand; > 0: GA cheaper)")
+    ax.set_ylabel("series-windows")
+    fig.tight_layout(); fig.savefig(FIG / "ga_minus_shared_per_series.png",
+                                    dpi=150); plt.close(fig)
+
+
+# ================================================================= report
+def _md(df: pd.DataFrame, floatfmt: str = ".2f") -> str:
+    cols = list(df.columns)
+    lines = ["| " + " | ".join(map(str, cols)) + " |",
+             "|" + "|".join("---" for _ in cols) + "|"]
+    for _, r in df.iterrows():
+        cells = []
+        for c in cols:
+            v = r[c]
+            if isinstance(v, (float, np.floating)):
+                cells.append("" if np.isnan(v) else
+                             (f"{v:.2e}" if (abs(v) < 1e-3 and v != 0)
+                              else format(v, floatfmt)))
+            else:
+                cells.append(str(v))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def main_methods(cache: dict) -> list[str]:
+    """Methods of setting 'main' (GA variants only if run in every window)."""
+    ga_ms = [f"ga:{v}" for v in GA_VARIANTS
+             if all(any(k[:3] == ("main", f"ga:{v}", w) for k in cache)
+                    for w in WINDOWS)]
+    return ["rule_z_fixed", "tuned_shared"] + ga_ms + ["hill", "spsa",
+                                                       "powell"]
+
+
+def calibration_sentence(cal: pd.DataFrame, crk: pd.DataFrame) -> str:
+    a = cal[cal.window.astype(str) == "all"].set_index("pool")
+    return (f"Over all windows the 5-95% band covers "
+            f"{a.loc['opt', 'coverage_90_pct']:.1f}% (opt) and "
+            f"{a.loc['eval', 'coverage_90_pct']:.1f}% (eval) of the actual "
+            f"values (target 90%), the mean bias is "
+            f"{a.loc['opt', 'scenario_mean_minus_actual']:+.2f} (opt) and "
+            f"{a.loc['eval', 'scenario_mean_minus_actual']:+.2f} (eval) "
+            f"units per series-day, and the pool residual std "
+            f"({a.loc['opt', 'pool_resid_std']:.2f}) compares with the "
+            f"test forecast-error std ({a.loc['opt', 'test_error_std']:.2f}). "
+            f"Zero-demand series-days are {a.loc['eval', 'zero_share_scenarios_pct']:.1f}% "
+            f"of the eval scenarios and {a.loc['opt', 'zero_share_scenarios_pct']:.1f}% "
+            f"of the opt scenarios against "
+            f"{a.loc['opt', 'zero_share_actual_pct']:.1f}% of the actual "
+            f"test demand, and the median series is "
+            f"{a.loc['eval', 'median_series_width_ratio']:.2f}x (eval) as "
+            f"wide as its actual errors over all windows (per window: "
+            + ", ".join(f"{r.median_series_width_ratio:.2f}" for r in
+                        cal[(cal.pool == 'eval')
+                            & (cal.window.astype(str) != 'all')]
+                        .itertuples())
+            + f"). The median percentile of the actual cost within the eval "
+            f"cost distribution is "
+            f"{crk['actual_percentile_in_eval'].median():.0f}; the actual cost "
+            f"is below the eval median in "
+            f"{int((crk['actual_percentile_in_eval'] < 50).sum())} of "
+            f"{len(crk)} policy-windows.")
+
+
+def write_report(cache: dict, runs: pd.DataFrame, final: str,
+                 sel: pd.DataFrame) -> Path:
+    ov = pd.read_csv(scn.OVERLAP_PATH)
+    old_p = RESULTS / "scenario_overlap_shared.csv"
+    ov_old = pd.read_csv(old_p) if old_p.exists() else None
     st = pd.read_csv(RESULTS / "stats_tests.csv")
-    msall = pd.read_csv(RESULTS / "method_comparison_summary.csv")
-    orig = ["GA", "Random search", "(1+1) hill climber, from baseline",
-            "(1+1) hill climber, random start", "Grid: shared z, cover"]
-    ms = msall[(msall["setting"] == "default")
-               & msall["method"].isin(orig)].set_index("method")
-    sens = pd.read_csv(RESULTS / "sensitivity_summary.csv")
-    unc = pd.read_csv(RESULTS / "uncertainty.csv")
-    fin = pd.read_csv(RESULTS / "final_summary.csv")
-    pb = st[st["comparison"] == "policy_GA vs baseline"]
-    po = st[st["comparison"] == "policy_GA vs open-loop_GA"]
-    sd = st[st["test"] == "across_seeds"].iloc[0]
-    hc_eval = ms.loc["(1+1) hill climber, from baseline", "eval_cost_mean"]
-    ga_eval = ms.loc["GA", "eval_cost_mean"]
-    L = ["# Stage 7 - experiments report", "",
-         "Cost = fixed + holding + stockout + spoilage (purchase spend is "
-         "reported, not a cost). Goodwill 0.2 x price per lost unit is an "
-         "ASSUMPTION. All GA runs use the saved policy-GA settings "
-         "(pop 60, 100 generations, 5860 evaluations). Window 1 unless "
-         "stated.", "",
-         "## 1. Significance (1000 eval scenarios, paired)", "",
-         "| Window | Policy GA vs baseline: improvement | mean diff [95% CI] | "
-         "GA cheaper in | Policy GA vs open-loop GA: improvement |",
-         "|---|---|---|---|---|"]
-    for (_, a), (_, b) in zip(pb.iterrows(), po.iterrows()):
-        L.append(f"| {int(a.window)} | {a.improvement_pct:.1f}% | "
-                 f"{a.mean_diff_b_minus_a:.1f} [{a.ci95_low:.1f}, "
-                 f"{a.ci95_high:.1f}] | {a.a_wins_pct:.1f}% of scenarios | "
-                 f"{b.improvement_pct:.1f}% ({b.a_wins_pct:.0f}% of "
-                 "scenarios) |")
-    L += ["", f"Across the 5 window-1 seeds the policy-GA improvement over "
-          f"the baseline is {sd.improvement_pct:.1f}% +/- {sd.seed_std:.1f}% "
-          f"(95% CI [{sd.ci95_low:.1f}, {sd.ci95_high:.1f}], seeds: "
-          f"{sd.seed_values}). Wilcoxon p < 1e-50 in every window "
-          "(see stats_tests.csv).", "",
-         "**Interpretation**",
-         "- The policy GA beats the tuned (s,S) baseline in all 4 windows "
-         f"({pb.improvement_pct.min():.1f}-{pb.improvement_pct.max():.1f}%); "
-         "the paired CIs exclude 0 and the GA is cheaper in 90-96% of "
-         "scenarios.",
-         "- The open-loop GA is far worse than both (about 2x the cost): a "
-         "fixed plan cannot react to realised demand, the policy can.",
-         "- Seeds differ (std 1.9 points, range 8.3-13.5%), so single-seed "
-         "figures should carry that uncertainty; all 5 seeds win.",
-         "- The scenario-level test treats scenarios as independent "
-         "draws of one forecast window; it says nothing about forecast "
-         "error outside the 4 test weeks (only 4 windows).",
-         "- Window 3 has the smallest gain (9.8%; GA cheaper in 90.2% of "
-         "scenarios).", "",
-         "## 2. Is the GA worth it? (same 60-gene encoding, same 200 opt "
-         "scenarios, 5860 evaluations, 3 seeds)", "",
-         "| Method | opt cost | eval cost | evals to reach baseline "
-         f"({ms['baseline_opt_cost'].iloc[0]:.1f}) | evals to 5% better |",
-         "|---|---|---|---|---|"]
-    for name, r in ms.iterrows():
-        e5 = ("never" if r.n_reached_5pct == 0
-              else f"{r.evals_to_5pct_better_mean:.0f}")
-        L.append(f"| {name} | {r.opt_cost_mean:.1f} +/- {r.opt_cost_std:.1f}"
-                 f" | {r.eval_cost_mean:.1f} +/- {r.eval_cost_std:.1f} | "
-                 f"{r.evals_to_baseline_mean:.0f} | {e5} |")
-    L += ["", "GA and the hill climber from the baseline start from the "
-          "baseline (GA: 10% seeded population), so reaching the baseline "
-          "cost is immediate for them.", "",
-          "**Interpretation**",
-          "- Random search never gets 5% below the baseline: in 60 "
-          "dimensions uniform sampling is hopeless.",
-          "- The shared-(z, cover) grid search, a better-tuned baseline, "
-          "already gains about 7% (opt 179 vs 192).",
-          "- The simple (1+1) hill climber beats the GA at equal budget "
-          f"({hc_eval:.1f} vs {ga_eval:.1f} eval cost) and "
-          "reaches 5% better in about 80 evaluations vs about 700 for the GA; "
-          "even from a random start it beats the GA.",
-          "- So on this encoding the population-based search is NOT shown to "
-          "be worth its cost; the GA's value is in per-series policy "
-          "parameters, which a local search finds as well. The GA settings "
-          "(pop 60, 100 gens) were not tuned here; stage 7b below tunes "
-          "them and adds a memetic GA.",
-          "- 3 seeds only; the hill-climber advantage (about 8 cost units, "
-          "5%) is larger than its own seed spread (1-2) but similar to "
-          "the GA's (5), so treat the size with caution; the direction is "
-          "the same in all 3 seeds.", "",
-         "## 3. Sensitivity to cost assumptions (2 seeds; baseline z "
-         "re-tuned per setting; improvement = eval-cost gain over that "
-         "baseline)", "",
-         "| Factor | Level | Baseline z | Baseline eval cost | GA eval cost | "
-         "Improvement (min-max) |", "|---|---|---|---|---|---|"]
-    for r in sens.itertuples():
-        lv = "default" if r.factor == "default" else f"{r.level:g}"
-        L.append(f"| {r.factor} | {lv} | {r.baseline_z:g} | "
-                 f"{r.base_eval_cost:.1f} | {r.ga_eval_cost:.1f} | "
-                 f"{r.improvement_eval_pct:.1f}% ({r.improvement_min:.1f}-"
-                 f"{r.improvement_max:.1f}) |")
-    L += ["", "**Interpretation**",
-          "- The GA beats the re-tuned baseline in every setting "
-          f"({sens.improvement_eval_pct.min():.1f}-"
-          f"{sens.improvement_eval_pct.max():.1f}%); the conclusion does "
-          "not hinge on one assumption.",
-          "- The largest gain is with a high fixed order cost (2.0: 17%), "
-          "where choosing when to order matters most; the smallest is with "
-          "a tight budget (1.2: 8.8%), where scaling dominates.",
-          "- Goodwill 0 (13%) vs 0.5 (10%) and unit cost ratio change the "
-          "gain by only 1-3 points, comparable to the 2-seed spread "
-          "(about 5 points at the default setting).",
-          "- Except for the fixed cost 2.0 setting, differences between "
-          "levels are within seed noise; do not rank them.",
-          "- The baseline's tuned z moves between 0.5 and 1.28, confirming "
-          "the baseline needs retuning per setting (it was).", "",
-          "## 4. Uncertainty level (residuals x scale, new scenario sets "
-          "with the same seeds; sigma scaled too; 2 seeds)", "",
-          "| Scale | Baseline z | Baseline eval cost | GA eval cost | "
-          "Improvement | Saving |", "|---|---|---|---|---|---|"]
-    g = unc.groupby("resid_scale").agg(
-        z=("baseline_z", "first"), b=("base_eval_cost", "mean"),
-        a=("ga_eval_cost", "mean"), i=("improvement_eval_pct", "mean"))
-    for k, r in g.iterrows():
-        L.append(f"| {k:g} | {r.z:g} | {r.b:.1f} | {r.a:.1f} | {r.i:.1f}% | "
-                 f"{r.b - r.a:.1f} |")
-    L += ["", "**Interpretation**",
-          "- Costs rise steeply with uncertainty for both methods "
-          "(137 -> 188 -> 286 for the baseline).",
-          "- The relative GA advantage shrinks as uncertainty grows "
-          "(22% -> 11% -> 8%), while the absolute saving stays at "
-          "about 20-30 cost units.",
-          "- At low uncertainty a per-series tuned safety level can trim "
-          "buffers; at high uncertainty everything needs large buffers and "
-          "the gap narrows.",
-          "- Fill rates stay about equal between GA and baseline "
-          "(0.975-0.998), so the saving comes from cheaper ordering.",
-          "- Only residual scale was varied; forecast bias or "
-          "different demand distributions were not tested.", "",
-          "## 5. Final summary", "",
-          "results/final_summary.csv has window x method x (eval, actual) "
-          "with all cost components, purchase spend, fill rate, lost and "
-          "spoiled units. Figures: main_total_cost.png, "
-          "cost_components_stacked.png, fill_rate.png, "
-          "policy_params_heatmap.png, method_convergence.png, "
-          "sensitivity.png, uncertainty.png (results/figures/).", "",
-          "**Interpretation**",
-          "- Ranking is the same in every window on the eval scenarios: "
-          "policy GA < baseline << open-loop GA.",
-          "- On the single actual demand the ranking holds except that the "
-          "policy-GA advantage is small in window 3 (203 vs 212).",
-          "- The open-loop GA falls below fill rate 0.90 on actual demand in "
-          "windows 3 and 4; the policy methods stay at 0.96-0.998.",
-          "- The GA's z_i and cover_i vary a lot by series and by window "
-          "(heatmap), so part of the gain may be window-specific tuning "
-          "rather than a stable rule.",
-          "- Caveat: model costs (goodwill 0.2, order cost, shelf lives) "
-          "are assumptions, not M5 data."]
-    L[next(i for i, l in enumerate(L) if l.startswith("## 3.")):0] = \
-        _section_7b(msall) + _section_7c(msall)
-    path = RESULTS / "experiments_report.md"
-    path.write_text("\n".join(L) + "\n", encoding="utf-8")
-    return path
+    prim = st[st.test.str.startswith("actual_demand")]
+    ms = main_methods(cache)
+    at = actual_table(cache, "main", ms)
+    at["method"] = at["method"].map(lambda m: LABEL.get(m, m))
+    cal = pd.read_csv(RESULTS / "scenario_calibration.csv")
+    crk = pd.read_csv(RESULTS / "cost_calibration.csv")
+    post = pd.read_csv(RESULTS / "ga_variant_posthoc_rules.csv")
+    bv = bias_variance_table(runs)
+    bv_show = bv[["variant", "n_genes", "opt_cost_mean_per_window",
+                  "in_sample_scenario_cost_mean_per_window",
+                  "actual_cost_mean_per_window", "actual_cost_seed_std",
+                  "actual_minus_opt_gap"]]
+    cb = []
+    for m in ("rule_z_fixed", "tuned_shared", f"ga:{final}"):
+        pick = [best_by_opt(cache, "main", m, w) for w in WINDOWS]
+        cb.append({"method": f"GA ({final})" if m.startswith("ga")
+                   else LABEL[m],
+                   **{k: sum(p["actual_breakdown"][k] for p in pick)
+                      for k in ("fixed", "holding", "stockout", "spoilage")},
+                   "total": sum(p["actual_cost"] for p in pick),
+                   "fill_rate": float(np.mean([p["actual_fill"]
+                                               for p in pick]))})
+    cbd = pd.DataFrame(cb)
+    cbd["fixed_share_%"] = 100 * cbd["fixed"] / cbd["total"]
+    jp = RESULTS / "joint_replenishment.csv"
+    joint = pd.read_csv(jp) if jp.exists() else None
+    pf = prim[prim.comparison == f"ga_{final} vs tuned_shared"].iloc[0]
+    pr = prim[prim.comparison == f"ga_{final} vs rule_z_fixed"].iloc[0]
+    ps = prim[prim.comparison == "tuned_shared vs rule_z_fixed"].iloc[0]
+    cfg = ga.load_policy_config()
+    L = ["# Experiments report (revised pipeline)", "",
+         "All numbers are produced by `python -m src.experiments` from "
+         "`results/experiments_cache.pkl`; nothing is edited by hand. "
+         "Costs are totals over the four 7-day test windows "
+         "(2016-04-25 to 2016-05-22) for the 30 series unless stated. "
+         "Actual demand is used only to score the final policies; fitting "
+         "and grid search use the 200 optimisation scenarios and the final "
+         "GA variant is chosen from optimisation / evaluation scenario cost.",
+         "", "## 1. Opt / eval scenario independence (Task 2)", "",
+         "Residual blocks for the optimisation scenarios come from the "
+         "cross-validation folds, those for the evaluation scenarios from "
+         "the validation residuals only (`scenarios.residual_split: "
+         "disjoint`). A block never straddles two sources, so no source day "
+         "is shared. Overlap per store and window (share of evaluation "
+         "store-blocks equal to an optimisation block; share of evaluation "
+         "source days that are also optimisation days):", "",
+         _md(ov[["window", "store", "opt_distinct_blocks",
+                 "eval_distinct_blocks", "identical_block_pct",
+                 "shared_day_pct"]], ".1f"), ""]
+    if ov_old is not None:
+        L += [f"Before the fix (`shared`): "
+              f"{ov_old.identical_block_pct.min():.0f}-"
+              f"{ov_old.identical_block_pct.max():.0f}% of evaluation "
+              "store-blocks were identical to an optimisation block. "
+              f"Caveat: the disjoint evaluation set has only "
+              f"{int(ov.eval_distinct_blocks.max())} distinct source blocks "
+              "per store (the 28 validation days), so the 1000 evaluation "
+              "scenarios contain far fewer independent draws than 1000; "
+              "the primary tests therefore use actual demand per series.",
+              ""]
+    L += ["## 2. Primary result: actual-demand cost (Tasks 2, 3)", "",
+          "Total cost on the actual demand of each window. Search methods "
+          "show the run with the lowest optimisation cost in each window; "
+          "`total_seedmean` is the mean over all seeds (windows summed).",
+          "`evals_per_window` = simulations of the 200-scenario "
+          "optimisation set used per run and window (rule_z_fixed: its z "
+          "grid, tuned once on window 1; tuned_shared: 13 x 9 grid; search "
+          "methods: the evaluation budget). `ga:dept_seeded` is an extra "
+          "experiment added after the main design (see section 3).",
+          "", _md(at), "",
+          "### Paired tests on actual-demand cost", "",
+          "Primary: Wilcoxon signed-rank over the 30 series x 4 windows = "
+          "120 paired costs; confidence intervals resample SERIES (not "
+          "scenarios). Improvement > 0 means the first method is cheaper. "
+          "Caveat: series in the same store share scenario blocks (and the "
+          "store's budget / capacity), so the 120 pairs are not fully "
+          "independent and the p-values are optimistic. Two coarser tests "
+          "are shown alongside: the 12 store-window totals and the 4 window "
+          "totals (with 4 pairs the smallest possible two-sided Wilcoxon p "
+          "is 0.125, so it can only show the direction).", "",
+          _md(prim[["comparison", "n_pairs", "total_cost_a", "total_cost_b",
+                    "improvement_pct", "ci95_low_pct", "ci95_high_pct",
+                    "a_cheaper_series_pct", "wilcoxon_p",
+                    "store_windows_a_cheaper", "wilcoxon_p_store_windows",
+                    "window_totals_a_cheaper", "wilcoxon_p_window_totals"]],
+              ".3f"), "",
+          "Per-window comparison (cost of the second method minus the "
+          "first, on actual demand; > 0: first method cheaper):", "",
+          _md(prim[["comparison"] + [f"diff_b_minus_a_window{w}"
+                                     for w in WINDOWS]]), "",
+          f"Selected final GA variant: **{final}** ({N_GENES[final]} genes). "
+          f"GA({final}) vs tuned_shared: {pf.improvement_pct:+.2f}% "
+          f"(95% series-bootstrap CI {pf.ci95_low_pct:+.2f} to "
+          f"{pf.ci95_high_pct:+.2f}%, Wilcoxon p = {pf.wilcoxon_p:.3g}). "
+          f"GA vs rule_z_fixed: {pr.improvement_pct:+.2f}% "
+          f"(p = {pr.wilcoxon_p:.3g}). tuned_shared vs rule_z_fixed: "
+          f"{ps.improvement_pct:+.2f}% (p = {ps.wilcoxon_p:.3g}).", ""]
+    if pf.ci95_low_pct <= 0 or pf.improvement_pct <= 0:
+        L += ["**On actual demand the GA is not shown to beat the "
+              "per-window tuned shared (z, cover) baseline** (confidence "
+              "interval includes 0 or the sign is negative). Any larger gain "
+              "versus rule_z_fixed reflects the weaker baseline.", ""]
+    L += ["## 3. Gene sharing and shrinkage (Task 4)", "",
+          "Cost per window: mean over seeds within each window, then over "
+          "windows; `actual_cost_seed_std` = seed std within a window, "
+          "averaged over windows; "
+          "`actual_minus_opt_gap` = actual - opt (a growing gap with more "
+          "genes indicates overfitting to the optimisation scenarios).", "",
+          _md(bv_show), "",
+          f"tuned_shared (2 parameters per window) for reference: opt "
+          f"{bv.attrs['shared']['opt_cost']:.2f}, in-sample scenario "
+          f"{bv.attrs['shared']['in_sample_scenario_cost']:.2f}, actual "
+          f"{bv.attrs['shared']['actual_cost']:.2f}. The shrinkage penalty "
+          "is lambda x mean((z_i - mean z)^2 + (cover_i - mean cover)^2) in "
+          "cost units (for `dept_seeded`: towards the window's tuned_shared "
+          "(z, cover) instead of the mean). `dept_seeded` is the extra "
+          "experiment: dept genes, initial population seeded with "
+          "tuned_shared's (z, cover), shrinkage lambda 2 towards it.", "",
+          "![genes vs cost](figures/genes_vs_cost.png)", "",
+          "## 4. Final variant selection rule (Task 5)", "",
+          f"GA settings (config `ga_policy`): population "
+          f"{cfg['population_size']}, SBX eta {cfg['sbx_eta']}, "
+          f"polynomial mutation eta {cfg['poly_eta']} with per-gene "
+          f"probability {cfg['poly_indpb_k']}/n_genes, tournament "
+          f"{cfg['tournament_size']}, elitism {cfg['elitism']}, 10% seeded "
+          f"with the baseline, budget {cfg['max_evals']} evaluations per "
+          "run. These come from the earlier tuning experiment, which was "
+          "run on the old (shared-split) scenarios and was not repeated.", "",
+          "Rule: the variant with the lowest in-sample scenario (disjoint "
+          "evaluation) cost, averaged over seeds and windows; a variant "
+          "within 0.25% of the best is replaced by the one with fewer "
+          "genes. Actual demand plays no role. The rule was coded before any "
+          "actual-demand result of the new pipeline was seen and was not "
+          "changed afterwards.", "",
+          _md(sel[["variant", "n_genes", "opt_cost",
+                   "in_sample_scenario_cost", "selected"]]), "",
+          "**Post-hoc sensitivity check (NOT the selection).** What other "
+          "candidate rules would have picked; the last row uses actual "
+          "demand and is shown only to make the gap visible:", "",
+          _md(post), "",
+          "## 5. Scenario calibration (diagnostic)", "",
+          "Coverage of the ACTUAL test demand (30 series x 7 days per "
+          "window) by the 5-95% band of each scenario set, the scenario "
+          "bias (mean scenario demand - actual), band width and spread, and "
+          "the residual pools against the test-period forecast errors "
+          "(actual - forecast). Not used for any tuning.", "",
+          _md(cal[["window", "pool", "coverage_90_pct", "below_band_pct",
+                   "above_band_pct", "scenario_mean_minus_actual",
+                   "mean_band_width", "scenario_std", "pool_resid_mean",
+                   "pool_resid_std", "test_error_mean", "test_error_std"]]),
+          "", "Per-series spread (root-mean-square deviation from the "
+          "forecast, averaged over series; ratio > 1 = scenarios wider than "
+          "the actual errors) and share of zero-demand series-days:", "",
+          _md(cal[["window", "pool", "rms_scenario_minus_forecast",
+                   "rms_actual_minus_forecast", "median_series_width_ratio",
+                   "zero_share_scenarios_pct", "zero_share_actual_pct"]]),
+          "",
+          "Where the actual-demand cost falls in the eval-scenario cost "
+          "distribution of the same policy:", "", _md(crk), "",
+          calibration_sentence(cal, crk), "",
+          "## 6. Cost breakdown on actual demand", "", _md(cbd), "",
+          f"The fixed ordering cost is {cbd.iloc[0]['fixed_share_%']:.0f}% "
+          f"of the objective for rule_z_fixed, "
+          f"{cbd.iloc[1]['fixed_share_%']:.0f}% for tuned_shared and "
+          f"{cbd.iloc[2]['fixed_share_%']:.0f}% for the GA, so differences "
+          "between policies are largely differences in the number of "
+          "orders placed.", ""]
+    if joint is not None:
+        L += ["## 7. Joint replenishment and tight budget (Task 8)", "",
+              "Windows 1-4 (totals over windows); mean and seed spread of 3 "
+              f"seeds (GA variants {', '.join(joint_ga_variants(final))}); "
+              "`main` = the default setting on the same windows (GA seeds "
+              "1-3 only, so the spread is comparable). `store_delivery`: "
+              "fixed cost "
+              f"{sim.load_cost_config()['store_delivery_cost']} once per "
+              "store-day with any order, calibrated so rule_z_fixed pays the "
+              "same fixed spend as under per_line (see config). "
+              "`budget1.2`: daily_budget_ratio 1.2.", "",
+              _md(joint[["setting", "method", "n_seeds", "opt_mean",
+                         "scenario_mean", "scenario_std", "actual_mean",
+                         "actual_std", "actual_min", "actual_max",
+                         "scenario_vs_tuned_shared_pct",
+                         "actual_vs_tuned_shared_pct"]]), ""]
+    L += ["## 8. Limitations", "",
+          "- Only 22 distinct evaluation blocks per store (28 validation "
+          "days): scenario-level statistics are weak, and conclusions rest "
+          "on the actual demand of one 28-day test period (30 series, 4 "
+          "windows).",
+          "- One residual model (block bootstrap of RF residuals); the "
+          "optimisation set uses cross-validation residuals, which come "
+          "from models trained on less data than the final forecaster.",
+          "- Costs, the goodwill ratio, case pack, budget and capacity are "
+          "assumptions (M5 has no cost data). No series changes its sell "
+          "price during the test period, so per-window prices (Task 6) do "
+          "not change any number here.",
+          "- `sim.lead_time_days`, `sim.terminal_value` and "
+          "`sim.chain_windows` are implemented and tested but not used in "
+          "the headline experiments (defaults off); no result here depends "
+          "on them.",
+          "- The 120 series-window pairs of the primary test are not "
+          "independent (series of a store share scenario blocks and "
+          "constraints); the store-window and window-total tests are "
+          "coarser but have little power (4 windows).",
+          "- The tuned GA settings (population, SBX eta, mutation rate) "
+          "come from tuning on the old shared-split scenarios and were not "
+          "re-tuned.",
+          "- `ga:dept_seeded` was added after the main design as an extra "
+          "experiment; it is a candidate under the same pre-coded selection "
+          "rule (which did not pick it), and it was not run under the Task-8 "
+          "settings (those cover the selected `dept` variant and `item`).",
+          "- Powell stops when its own convergence test is met, so it used "
+          "fewer evaluations than the 5,860 budget in some windows.",
+          "- Not re-run under the new scenarios: the cost-ratio sensitivity "
+          "and residual-scale uncertainty experiments and the open-loop "
+          "210-gene GA; their old results are in "
+          "`results/legacy_shared_split/` and must not be quoted as current.",
+          "- The legacy numerical-method evidence (finite-difference "
+          "gradient of zero almost everywhere because order quantities are "
+          "whole cases, L-BFGS-B stalling at its start point, the "
+          "newsvendor comparison) was not re-run, but it does not depend on "
+          "the scenario split: it follows from the piecewise-constant "
+          "objective, which is the same for any scenario set.", ""]
+    p = RESULTS / "experiments_report.md"
+    p.write_text("\n".join(L), encoding="utf-8")
+    return p
+
+
+# ============================================================= CLI stages
+def run_analyse() -> str:
+    cache = _load_cache()
+    runs = runs_table(cache)
+    runs.to_csv(RESULTS / "runs_all.csv", index=False)
+    final, sel = select_final_variant(runs)
+    sel.to_csv(RESULTS / "ga_variant_selection.csv", index=False)
+    print("final GA variant (opt/eval scenario cost only):", final)
+    bias_variance_table(runs).to_csv(RESULTS / "bias_variance_genes.csv",
+                                     index=False)
+    stats_tables(cache, final).to_csv(RESULTS / "stats_tests.csv",
+                                      index=False)
+    posthoc_rules(runs).to_csv(RESULTS / "ga_variant_posthoc_rules.csv",
+                               index=False)
+    calibration_table().to_csv(RESULTS / "scenario_calibration.csv",
+                               index=False)
+    ms = main_methods(cache)
+    cost_rank_table(cache, ["rule_z_fixed", "tuned_shared", f"ga:{final}"]
+                    ).to_csv(RESULTS / "cost_calibration.csv", index=False)
+    actual_table(cache, "main", ms).to_csv(
+        RESULTS / "actual_cost_by_window.csv", index=False)
+    g = runs[runs.setting == "main"]
+    (g.groupby(["method", "window"])
+      .agg(seeds=("seed", "nunique"), evals=("evals", "mean"),
+           opt_mean=("opt_cost", "mean"), opt_std=("opt_cost", "std"),
+           scenario_mean=("in_sample_scenario_cost", "mean"),
+           actual_mean=("actual_cost", "mean"),
+           actual_std=("actual_cost", "std"),
+           actual_min=("actual_cost", "min"),
+           actual_max=("actual_cost", "max"))
+      .reset_index().to_csv(RESULTS / "method_comparison_summary.csv",
+                            index=False))
+    rows = []
+    for w in WINDOWS:
+        for m in ("rule_z_fixed", "tuned_shared", f"ga:{final}"):
+            r = best_by_opt(cache, "main", m, w)
+            rows.append({"window": w, "method": m, "opt_cost": r["opt_cost"],
+                         "in_sample_scenario_cost": r["eval_cost"],
+                         "actual_cost": r["actual_cost"],
+                         "actual_fill": r["actual_fill"],
+                         **{f"actual_{k}": v for k, v in
+                            r["actual_breakdown"].items()}})
+    pd.DataFrame(rows).to_csv(RESULTS / "final_summary.csv", index=False)
+    if any(k[0] != "main" for k in cache):
+        joint_table(runs, final).to_csv(RESULTS / "joint_replenishment.csv",
+                                        index=False)
+    write_policy_params(cache, final)
+    make_figures(cache, runs, final)
+    return final
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--stage", default="all",
-                    choices=["stats", "compute", "analyse", "report", "tune7b",
-                             "analyse7b", "numeric7c", "analyse7c", "all"])
+                    choices=["main", "joint", "extra", "analyse", "report",
+                             "all"])
     ap.add_argument("--workers", type=int, default=12)
     a = ap.parse_args()
     RESULTS.mkdir(exist_ok=True)
-    if a.stage in ("stats", "all"):
-        print(run_stats().round(4).to_string(index=False))
-    if a.stage in ("compute", "all"):
-        run_compute(a.workers)
-    if a.stage == "tune7b":
-        run_compute_7b(a.workers)
-    if a.stage == "analyse7b":
-        analyse_7b()
-    if a.stage == "numeric7c":
-        run_compute_7c(a.workers)
-    if a.stage == "analyse7c":
-        analyse_7c()
-    if a.stage in ("analyse", "all"):
-        run_analyse()
-    if a.stage in ("report", "analyse", "all"):
-        print("report:", write_report())
+    if a.stage in ("main", "all"):
+        run_pool(main_specs(), a.workers,
+                 "main (baselines, GA variants, hill, SPSA, Powell)")
+    if a.stage in ("joint", "all"):
+        final, _ = select_final_variant(runs_table(_load_cache()))
+        run_pool(joint_specs(final), a.workers,
+                 f"joint (per_store_delivery, budget 1.2; GA {final})")
+    if a.stage in ("extra", "all"):
+        run_pool(extra_specs(), a.workers,
+                 "extra (GA dept seeded with tuned_shared)")
+    final = None
+    if a.stage in ("analyse", "all", "report"):
+        final = run_analyse()
+    if a.stage in ("report", "all"):
+        cache = _load_cache()
+        runs = runs_table(cache)
+        _, sel = select_final_variant(runs)
+        print("wrote", write_report(cache, runs, final, sel))
 
 
 if __name__ == "__main__":

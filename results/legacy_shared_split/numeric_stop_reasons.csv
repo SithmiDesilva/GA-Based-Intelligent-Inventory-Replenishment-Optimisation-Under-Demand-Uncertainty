@@ -1,0 +1,21 @@
+method,start,seed,evaluations,stop_reason,iterations,grad_inf_norm,opt_cost
+L-BFGS-B (eps 1e-8),rand,1,61,CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL,0.0,0.0,244.1731823841748
+L-BFGS-B (eps 1e-8),rand,2,61,CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL,0.0,0.0,252.5723350577895
+L-BFGS-B (eps 1e-8),rand,3,61,CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL,0.0,0.0,234.89108936467048
+L-BFGS-B (eps 1e-8),base,0,61,CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL,0.0,0.0,192.13607572685535
+L-BFGS-B (eps 0.05),rand,1,3599,ABNORMAL: ,15.0,19.17829262987261,187.48637087168194
+Powell,rand,2,4313,Optimization terminated successfully.,4.0,,162.5547276468377
+Powell,base,0,4287,Optimization terminated successfully.,4.0,,162.6422635744738
+L-BFGS-B (eps 0.05),rand,2,4514,ABNORMAL: ,19.0,14.425778928991287,190.5061159788083
+Powell,rand,3,5391,Optimization terminated successfully.,5.0,,161.29737015437203
+Nelder-Mead,rand,2,5860,budget exhausted,,,248.07615306642055
+Nelder-Mead,rand,1,5860,budget exhausted,,,241.94570781576036
+Nelder-Mead,rand,3,5860,budget exhausted,,,226.63317067862968
+L-BFGS-B (eps 0.05),base,0,5860,budget exhausted,,,183.07029573375905
+Powell,rand,1,5404,Optimization terminated successfully.,5.0,,162.13606875701
+L-BFGS-B (eps 0.05),rand,3,5860,budget exhausted,,,199.47732996431208
+Nelder-Mead,base,0,5860,budget exhausted,,,187.5683751205598
+SPSA,rand,1,5860,budget exhausted,,,159.91247932226506
+SPSA,rand,2,5860,budget exhausted,,,158.93732945950393
+SPSA,base,0,5860,budget exhausted,,,161.1047652308705
+SPSA,rand,3,5860,budget exhausted,,,160.1143636919012

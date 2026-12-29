@@ -34,16 +34,33 @@ features:
 costs:   # ASSUMPTIONS, derived from sell_price (p). See report table "Cost assumptions".
   unit_cost_ratio: 0.70          # unit cost c = 0.70 * p (~30% gross margin)
   holding_rate_per_day: 0.0007   # h = 0.0007 * c per unit per day (~25%/year)
-  stockout_cost: margin          # per unit short = p - c
+  stockout_cost: margin          # per unit short = (p - c) + goodwill_ratio x p
   spoilage_cost: unit_cost       # per expired unit = c
+  price_basis: window            # Task 6: window = unit cost / goodwill / holding from the sell price valid on the window's first day; last_known = old (price of the last data day, 2016-05-22, for every window)
+  goodwill_ratio: 0.2            # ASSUMPTION: loss of customer goodwill per lost unit = 0.2 x p, added to the lost margin (p - c)
+  # Objective = fixed + holding + stockout + spoilage. Purchase spend is REPORTED (and limited by the daily budget) but is not a cost:
+  # sold units cost nothing, leftover sellable stock at day 7 carries over (no cost, no credit).
   shelf_life_days: {FOODS_1: 7, FOODS_2: 14, FOODS_3: 5}
   order_fixed_cost: 1.0          # per order, per item-store-day with qty > 0 (one case of 6 covers it via margin)
+  # Task 8: how the fixed ordering cost is charged.
+  #   per_line           : order_fixed_cost per item-store-day with qty > 0 (old; about 74% of the objective)
+  #   per_store_delivery : store_delivery_cost once per store-day on which ANY item of the store is ordered (joint replenishment);
+  #                        order_fixed_cost is then not charged. store_delivery_cost is calibrated so that the rule_z_fixed baseline's
+  #                        mean fixed spend on window-1 opt scenarios equals its per_line fixed spend (python -m src.inventory_sim --calibrate-store-delivery).
+  fixed_cost_mode: per_line
+  store_delivery_cost: 6.57      # = 137.9 mean per_line fixed spend / 21.0 mean store-days with an order (rule_z_fixed, window-1 opt scenarios; windows 1-4 give 6.57-6.59)
   case_pack: 6                   # orders are multiples of this
   # Orders are placed daily over the 7-day horizon (one decision per item-store-day).
   # Capacity limits inventory held; budget limits daily spend.
   # Store limits: limits computed from the TRAIN split only (no leakage).
   storage_capacity_days: 3.0     # max units ON HAND per store after each day's delivery = 3.0 x store mean daily demand (all 10 items)
   daily_budget_ratio: 1.5        # max PURCHASE cost per store per day = 1.5 x store mean daily purchase cost (sum of sales x unit_cost)
+
+# Task 7: modelling options of the simulator (all default to the old behaviour)
+sim:
+  chain_windows: false           # true: the actual-demand evaluation carries end-of-window stock (with ages) into the next window instead of restarting with 1 day of mean stock
+  terminal_value: false          # true: end stock (and units on order) is charged its expected spoilage after the window (FIFO sell-through at the mean daily demand), so stock cannot be dumped free at the end of a week
+  lead_time_days: 0              # orders placed on day t arrive on day t + L (the pipeline is empty at the window start); the policy orders up to cover L extra days
 
 forecast:
   horizon_days: 7              # orders are planned 7 days ahead: every feature must be known 7 days earlier
@@ -63,12 +80,72 @@ scenarios:
   block_len: 7                 # residual block length = planning window length (days)
   min_residuals: 28            # fewer residuals than this -> pool by demand_type
   n_windows: 4                 # consecutive 7-day planning windows from the first test day
+  # Task 2: where opt / eval scenarios draw their residual blocks from.
+  #   shared   : both from the whole pool (old behaviour: eval is in-sample, 82-96% of eval blocks == opt blocks)
+  #   disjoint : opt from the CV-fold residuals, eval from the validation residuals only (no shared days)
+  residual_split: disjoint
+  opt_sources: [cv_fold_1, cv_fold_2, cv_fold_3]
+  eval_sources: [val]
+  min_blocks: 20               # warn if a pool has fewer valid 7-day blocks than this
 
-# GA settings below are unvalidated PLACEHOLDERS, to be tuned in the GA stage.
+# GA (stage 6c). Chromosome = 210 ints (30 series x 7 days, series-major) = cases ordered.
 ga:
   population_size: 100
   generations: 200
-  crossover_rate: 0.8
-  mutation_rate: 0.05
   tournament_size: 3
+  crossover: uniform            # uniform | twopoint
+  crossover_rate: 0.8           # cxpb
+  cx_indpb: 0.5                 # uniform crossover per-gene swap prob
+  mutation_rate: 0.2            # mutpb (per individual)
+  mutation_gene_k: 1            # per-gene mutation prob = k / 210
+  mutation_steps: [1, 2]        # gene change of +/- 1 or 2 cases
   elitism: 2
+  early_stop_patience: 30       # generations without improvement
+  seeded_fraction: 0.10         # forecast plan + baseline plan (+ small mutations)
+  bound_days: 3.0               # gene upper bound = ceil(3 x max daily forecast / case_pack)
+  penalty_multiplier: 10        # capacity penalty per unit over = 10 x max unit cost
+  seeds: [1, 2, 3, 4, 5]
+
+baseline:
+  z: 1.65                       # default safety factor
+  z_grid: [0, 0.25, 0.5, 1.0, 1.28, 1.65, 2.0, 2.5]   # z picked on window-1 OPTIMISATION scenarios
+  # (s,S): s_t = f_t + z*sigma ; S_t = f_t + f_{t+1} + z*sigma ; sigma = residual std
+  # Task 3: two baselines are reported everywhere.
+  #   rule_z_fixed : the old baseline = ONE z tuned on window 1 only (z_grid above), cover = 2 days, used in every window
+  #   tuned_shared : per window, ONE shared (z, cover) grid-searched on that window's OPT scenarios only
+  tuned_shared:
+    z_grid: {start: 0.0, stop: 3.0, step: 0.25}
+    cover_grid: {start: 1.0, stop: 3.0, step: 0.25}
+
+# Policy-parameter GA (stage 6e): per series a safety factor z_i and a cover_i (days of forecast
+# to order up to) -> 60 real genes [z_1..z_30, cover_1..cover_30]. Fitness = mean mismatch cost
+# on the 200 opt scenarios of the (s,S) policy; budget/capacity handled by the policy's scaling.
+ga_policy:
+  # Task 5: tuned settings (stage 7b tuning: population 40, per-gene mutation 5/n_genes, SBX eta 5) are the
+  # defaults; every run is bounded by the same evaluation budget (max_evals) instead of by generations.
+  # Legacy (stage 6e) values: population_size 60, generations 100, sbx_eta 15, poly_indpb_k 1, no max_evals.
+  population_size: 40
+  generations: 1000000          # bounded by max_evals
+  tournament_size: 3
+  crossover_rate: 0.9           # SBX
+  sbx_eta: 5
+  mutation_rate: 1.0            # per individual; polynomial mutation, eta 20
+  poly_eta: 20
+  poly_indpb_k: 5               # per-gene mutation probability = poly_indpb_k / n_genes (5/60 for 60 genes)
+  elitism: 2
+  early_stop_patience: 1000000
+  max_evals: 5860               # evaluation budget of every GA run (= 60 + 58 x 100, the legacy budget)
+  seeded_fraction: 0.10         # tuned baseline (all z = best z, cover 2) + small perturbations
+  # Task 4: gene sharing. series = 60 genes (z_i, cover_i per series), item = 20 (shared across stores),
+  # dept = 6 (FOODS_1/2/3), store = 6 (CA_1/TX_1/WI_1). The chromosome is expanded to 60 per-series parameters.
+  gene_sharing: series
+  shrinkage_lambda: 0.0         # fitness += lambda * mean((z_i - mean z)^2 + (cover_i - mean cover)^2)
+  seed_from: baseline          # baseline (rule_z_fixed genes) | tuned_shared (the window's shared z, cover)
+  shrink_target: mean          # mean (of the parameters) | tuned_shared (towards the window's shared z, cover)
+  final_variant: dept           # result of select_final_variant (opt+eval scenario cost only; see results/experiments_report.md). Not read by code: the API serves results/ga_policy_params_w*.csv
+  z_bounds: [0.0, 3.0]
+  cover_bounds: [1.0, 3.0]
+  perturb_sd: [0.1, 0.05]       # sd of the perturbation of z_i, cover_i for seeded individuals
+  seeds: [1, 2, 3, 4, 5]
+  other_window_seeds: [1, 2, 3]
+  max_secs_per_gen: 5           # above this, evaluate on the first 100 scenarios

@@ -34,13 +34,53 @@ def load_baseline_config() -> dict[str, Any]:
     return full["baseline"]
 
 
+def _grid(g: dict[str, float]) -> np.ndarray:
+    return np.round(np.arange(g["start"], g["stop"] + g["step"] / 2,
+                              g["step"]), 6)
+
+
+def tune_shared(forecast: np.ndarray, opt: np.ndarray, init: np.ndarray,
+                costs: sim.SimCosts, limits: sim.SimLimits,
+                sigma: np.ndarray, grids: dict | None = None
+                ) -> tuple[float, float, pd.DataFrame]:
+    """Baseline 'tuned_shared': ONE (z, cover) shared by all series, found by
+    grid search on the window's OPTIMISATION scenarios only (never on eval
+    or actual demand). Returns (z, cover, table of all grid cost values)."""
+    g = grids or load_baseline_config()["tuned_shared"]
+    rows = []
+    for z in _grid(g["z_grid"]):
+        for cov in _grid(g["cover_grid"]):
+            r = simulate_policy(forecast, opt, init, costs, limits, float(z),
+                                sigma, cover=float(cov))
+            rows.append({"z": float(z), "cover": float(cov),
+                         "mean_total_cost": r["mean_total_cost"]})
+    tab = pd.DataFrame(rows)
+    best = tab.loc[tab["mean_total_cost"].idxmin()]
+    return float(best["z"]), float(best["cover"]), tab
+
+
 def residual_sigma(series: list[tuple[str, str]],
-                   path: Path = RESIDUAL_PATH) -> np.ndarray:
-    """Residual std [N] per series from the residual pool (CV + val only)."""
+                   path: Path = RESIDUAL_PATH,
+                   sources: list[str] | str | None = "config") -> np.ndarray:
+    """Residual std [N] per series from the residual pool (CV + val only).
+
+    sources="config": with scenarios.residual_split = "disjoint" only the
+    optimisation sources (CV folds) are used, so the policy never sees the
+    validation residuals that generate the evaluation scenarios;
+    with "shared" the whole pool (old behaviour). A list selects explicitly.
+    """
     pool = pd.read_parquet(path)
     if set(pool["source"].astype(str)) - {"cv_fold_1", "cv_fold_2",
                                           "cv_fold_3", "val"}:
         raise ValueError("residual pool contains non-train/val sources")
+    if isinstance(sources, str) and sources == "config":
+        with open(ROOT / "config.yaml", encoding="utf-8") as f:
+            sc = yaml.safe_load(f)["scenarios"]
+        sources = (sc["opt_sources"]
+                   if sc.get("residual_split", "shared") == "disjoint"
+                   else None)
+    if sources is not None:
+        pool = pool[pool["source"].astype(str).isin(sources)]
     sd = pool.groupby([pool["item_id"].astype(str),
                        pool["store_id"].astype(str)])["residual"].std()
     return sd.loc[series].to_numpy(float)
@@ -71,24 +111,30 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
     # [N] (policy GA). S_t = `cover` days of forecast starting at day t
     # (whole days + a fraction of the next; beyond day T the last forecast
     # is repeated) + z * sigma. cover = 2 reproduces f_t + f_{t+1} exactly.
+    # With a lead time L (sim.lead_time_days) the policy also covers the L
+    # days until an order arrives: s_t = f_t + ... + f_{t+L} + z*sigma and
+    # S_t covers `cover` + L days. L = 0 is the old policy exactly.
+    lead = int(costs.lead_time)
     zs = (np.asarray(z, dtype=float) * sigma)[:, None]          # [N, 1]
-    cov = np.broadcast_to(np.asarray(cover, dtype=float), (N,))
-    s_pt = forecast + zs                                        # [N, T]
+    cov = np.broadcast_to(np.asarray(cover, dtype=float), (N,)) + lead
+    fut = lambda k: forecast[:, np.minimum(np.arange(T) + k, T - 1)]  # noqa
+    s_pt = sum(fut(k) for k in range(lead + 1)) + zs            # [N, T]
     cover_fc = np.zeros((N, T))
-    for k in range(4):
+    for k in range(4 + lead):
         w = np.clip(cov - k, 0.0, 1.0)[:, None]                 # [N, 1]
-        f_k = forecast[:, np.minimum(np.arange(T) + k, T - 1)]
-        cover_fc = w * f_k if k == 0 else cover_fc + w * f_k
+        cover_fc = cover_fc + w * fut(k)
     S_pt = cover_fc + zs
 
-    stock = np.zeros((S, N, L)); stock[:, :, 0] = init_stock
+    stock = sim.init_buckets(init_stock, S, N, L)
+    pipe = [np.zeros((S, N)) for _ in range(lead)]              # on order
     plan = np.zeros((S, N, T), dtype=int)
     sold = np.zeros((S, N, T)); spoiled = np.zeros((S, N, T))
     hold = np.zeros((S, N, T)); onhand = np.zeros((S, N, T))
+    received = np.zeros((S, N, T))
     n_bud = n_cap = 0
     viol_b = 0.0
     for t in range(T):
-        pos = stock.sum(2)                                      # [S, N]
+        pos = stock.sum(2) + (sum(pipe) if lead else 0.0)       # [S, N]
         need = np.where(pos < s_pt[:, t], S_pt[:, t] - pos, 0.0)
         cases = np.ceil(np.clip(need, 0, None) / pack).astype(int)
         if enforce_limits:
@@ -105,16 +151,28 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
             cases = np.where(f < 1, np.floor(cases * f + 1e-9),
                              cases).astype(int)
         plan[:, :, t] = cases
+        if lead:                       # order of day t arrives on day t + lead
+            pipe.append(cases * pack)
+            arriving = pipe.pop(0)
+        else:
+            arriving = cases * pack
+        received[:, :, t] = arriving
         stock, onhand[:, :, t], sold[:, :, t], spoiled[:, :, t], \
-            hold[:, :, t] = sim.day_step(stock, cases * pack,
+            hold[:, :, t] = sim.day_step(stock, arriving,
                                          demand[:, :, t], expire_mask)
     units = plan * pack[None, :, None]
     lost = demand - sold
+    fixed_s = sim.fixed_cost_per_series(plan, costs)            # [S, N]
+    spoil_s = (spoiled * costs.spoilage[None, :, None]).sum(2)  # [S, N]
+    term_s = np.zeros((S, N))
+    if costs.terminal_value:
+        term_s = sim.terminal_charge(stock, sum(pipe) if lead else None,
+                                     costs)
     br = {
-        "fixed": ((plan > 0) * costs.fixed[None, :, None]).sum((1, 2)),
+        "fixed": fixed_s.sum(1),
         "holding": (hold * costs.holding[None, :, None]).sum((1, 2)),
         "stockout": (lost * costs.stockout[None, :, None]).sum((1, 2)),
-        "spoilage": (spoiled * costs.spoilage[None, :, None]).sum((1, 2)),
+        "spoilage": spoil_s.sum(1) + term_s.sum(1),
     }
     per_scn = sum(br.values())
     spend = np.einsum("snt,nm->smt", units * c[None, :, None], onehot)
@@ -135,9 +193,21 @@ def simulate_policy(forecast: np.ndarray, demand: np.ndarray,
         "scaled_budget": n_bud / S, "scaled_capacity": n_cap / S,
         "n_store_days": M * T,
         "plan": plan, "sold": sold, "lost": lost, "spoiled": spoiled,
-        "received": units.astype(float), "end_stock": stock.sum(2),
-        "onhand": onhand,
+        "received": received, "end_stock": stock.sum(2),
+        "onhand": onhand, "hold": hold, "end_buckets": stock,
+        "fixed_series": fixed_s, "terminal_series": term_s,
+        "on_order": sum(pipe) if lead else np.zeros((S, N)),
     }
+
+
+def series_costs(res: dict[str, Any], costs: sim.SimCosts) -> np.ndarray:
+    """Cost of each series [S, N] from a `simulate_policy` result
+    (fixed + holding + stockout + spoilage; sums to per_scenario_cost)."""
+    return (res["fixed_series"]
+            + (res["hold"] * costs.holding[None, :, None]
+               + res["lost"] * costs.stockout[None, :, None]
+               + res["spoiled"] * costs.spoilage[None, :, None]).sum(2)
+            + res["terminal_series"])
 
 
 def capacity_diagnosis(window: int = 1) -> pd.DataFrame:
@@ -282,6 +352,16 @@ def run_baseline_checks() -> bool:
     check("7 cost(zero orders) > cost(forecast plan) > cost(tuned baseline)",
           zero_r["mean_total_cost"] > fc_r["mean_total_cost"]
           > bl_r["mean_total_cost"])
+    # 8 tuned_shared (per-window shared z, cover) is the grid argmin on opt
+    zs, cs, tab = tune_shared(fc, opt, init, costs, limits, sigma)
+    rs = simulate_policy(fc, opt, init, costs, limits, zs, sigma, cover=cs)
+    check("8 tuned_shared = grid argmin on the opt scenarios and <= any "
+          "grid point (z, cover=2)",
+          abs(rs["mean_total_cost"] - tab["mean_total_cost"].min()) < 1e-9
+          and tab["mean_total_cost"].min()
+          <= tab.query("cover == 2.0")["mean_total_cost"].min() + 1e-9,
+          f"z={zs}, cover={cs}, cost {rs['mean_total_cost']:.2f} vs rule "
+          f"{bl_r['mean_total_cost']:.2f}")
     print(f"\n{sum(results)}/{len(results)} baseline checks passed")
     return all(results)
 

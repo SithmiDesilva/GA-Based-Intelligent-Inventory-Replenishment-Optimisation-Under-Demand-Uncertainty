@@ -18,7 +18,7 @@ Run `python src/inventory_sim.py` to build data/processed/cost_table.csv and
 store_limits.csv and print the PASS/FAIL checks (cost layer + simulator).
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,13 +31,25 @@ CONFIG_PATH = ROOT / "config.yaml"
 FEATURES_PATH = ROOT / "data" / "processed" / "features.parquet"
 COST_TABLE_PATH = ROOT / "data" / "processed" / "cost_table.csv"
 STORE_LIMITS_PATH = ROOT / "data" / "processed" / "store_limits.csv"
-SCENARIO_DIR = ROOT / "data" / "processed" / "scenarios"
+SCENARIO_ROOT = ROOT / "data" / "processed" / "scenarios"
+
+
+def scenario_dir(split: str | None = None) -> Path:
+    """Folder of window_k.npz for a residual split (config scenarios.
+    residual_split: 'shared' = old, 'disjoint' = independent eval set)."""
+    if split is None:
+        with open(ROOT / "config.yaml", encoding="utf-8") as f:
+            split = yaml.safe_load(f)["scenarios"].get("residual_split",
+                                                       "shared")
+    return SCENARIO_ROOT / split
 
 POSITIVE_NUMERIC_KEYS = [
     "unit_cost_ratio", "goodwill_ratio", "holding_rate_per_day", "order_fixed_cost",
     "case_pack", "storage_capacity_days", "daily_budget_ratio",
 ]
 ALLOWED_MODES = {"stockout_cost": "margin", "spoilage_cost": "unit_cost"}
+PRICE_BASES = ("window", "last_known")
+FIXED_MODES = ("per_line", "per_store_delivery")
 
 
 @dataclass(frozen=True)
@@ -103,6 +115,17 @@ def load_cost_config(path: str | Path = "config.yaml") -> dict[str, Any]:
         if cfg[key] != allowed:
             raise ValueError(f"costs.{key} must be '{allowed}' "
                              f"(only supported option), got {cfg[key]!r}")
+    cfg.setdefault("fixed_cost_mode", "per_line")
+    cfg.setdefault("store_delivery_cost", 6.0)
+    if cfg["fixed_cost_mode"] not in FIXED_MODES:
+        raise ValueError(f"costs.fixed_cost_mode must be one of {FIXED_MODES}"
+                         f", got {cfg['fixed_cost_mode']!r}")
+    if cfg["store_delivery_cost"] <= 0:
+        raise ValueError("costs.store_delivery_cost must be positive")
+    cfg.setdefault("price_basis", "last_known")
+    if cfg["price_basis"] not in PRICE_BASES:
+        raise ValueError(f"costs.price_basis must be one of {PRICE_BASES}, "
+                         f"got {cfg['price_basis']!r}")
     shelf = cfg["shelf_life_days"]
     if not isinstance(shelf, dict) or not shelf:
         raise ValueError("costs.shelf_life_days must be a non-empty mapping")
@@ -111,6 +134,22 @@ def load_cost_config(path: str | Path = "config.yaml") -> dict[str, Any]:
             raise ValueError(f"shelf_life_days[{dept}] must be a positive "
                              f"integer, got {days!r}")
     return cfg
+
+
+def load_sim_config(path: str | Path = "config.yaml") -> dict[str, Any]:
+    """`sim` section of config.yaml (chain_windows, terminal_value,
+    lead_time_days) with the old behaviour as default."""
+    path = Path(path)
+    if not path.is_absolute():
+        path = ROOT / path
+    with open(path, encoding="utf-8") as f:
+        sc = (yaml.safe_load(f) or {}).get("sim") or {}
+    out = {"chain_windows": bool(sc.get("chain_windows", False)),
+           "terminal_value": bool(sc.get("terminal_value", False)),
+           "lead_time_days": int(sc.get("lead_time_days", 0))}
+    if out["lead_time_days"] < 0:
+        raise ValueError("sim.lead_time_days must be >= 0")
+    return out
 
 
 def _department(item_id: str) -> str:
@@ -526,6 +565,13 @@ class SimCosts:
     case_pack: np.ndarray
     shelf_life: np.ndarray
     store_idx: np.ndarray
+    # optional modelling flags (defaults = old behaviour), see config `sim`
+    # and `costs.fixed_cost_mode`
+    lead_time: int = 0
+    terminal_value: bool = False
+    mean_demand: np.ndarray | None = None       # [N] mean TRAIN daily demand
+    fixed_mode: str = "per_line"
+    store_fixed: np.ndarray | None = None       # [M] cost per store delivery
 
 
 @dataclass(frozen=True)
@@ -539,7 +585,10 @@ class SimLimits:
 
 
 def build_sim_inputs(series: list[tuple[str, str]], cost_table: pd.DataFrame,
-                     limits_df: pd.DataFrame) -> tuple[SimCosts, SimLimits]:
+                     limits_df: pd.DataFrame, cfg: dict[str, Any] | None = None,
+                     sim_cfg: dict[str, Any] | None = None,
+                     features: pd.DataFrame | None = None
+                     ) -> tuple[SimCosts, SimLimits]:
     """Arrange cost table / store limits into arrays in `series` order.
 
     series: list of (item_id, store_id), e.g. scenarios.series_order(...).
@@ -559,6 +608,20 @@ def build_sim_inputs(series: list[tuple[str, str]], cost_table: pd.DataFrame,
         fixed=f("order_fixed_cost"), case_pack=f("case_pack"),
         shelf_life=rows["shelf_life"].to_numpy(int),
         store_idx=np.array([stores.index(s) for _, s in series]))
+    cfg, sim_cfg = cfg or {}, sim_cfg or {}
+    mode = cfg.get("fixed_cost_mode", "per_line")
+    md = None
+    if sim_cfg.get("terminal_value") and features is not None:
+        tr = features[features["split"].astype(str) == "train"]
+        m = tr.groupby([tr["item_id"].astype(str),
+                        tr["store_id"].astype(str)])["sales"].mean()
+        md = m.loc[series].to_numpy(float)
+    costs = replace(
+        costs, lead_time=int(sim_cfg.get("lead_time_days", 0)),
+        terminal_value=bool(sim_cfg.get("terminal_value", False)),
+        mean_demand=md, fixed_mode=mode,
+        store_fixed=(np.full(len(stores), float(cfg["store_delivery_cost"]))
+                     if mode == "per_store_delivery" else None))
     limits = SimLimits(lim["capacity_units"].to_numpy(float),
                        lim["daily_budget"].to_numpy(float), stores)
     return costs, limits
@@ -600,6 +663,63 @@ def day_step(stock: np.ndarray, units: np.ndarray, demand_t: np.ndarray,
     return stock, onhand, take.sum(2), spoiled, stock.sum(2)    # 4 hold base
 
 
+def init_buckets(init_stock: np.ndarray, S: int, N: int, L: int
+                 ) -> np.ndarray:
+    """Opening stock [S, N, L] by age: `init_stock` is [N] (all fresh, the
+    default) or already age-bucketed [N, L] / [S, N, L] (chained windows)."""
+    init = np.asarray(init_stock, dtype=float)
+    stock = np.zeros((S, N, L))
+    if init.ndim == 1:
+        stock[:, :, 0] = init
+    elif init.ndim == 2:
+        stock[:, :, :init.shape[1]] = init[None]
+    else:
+        stock[:, :, :init.shape[2]] = init
+    return stock
+
+
+def fixed_cost_per_series(plan: np.ndarray, costs: SimCosts) -> np.ndarray:
+    """Fixed ordering cost attributed to each series, [S, N] (plan [S,N,T]
+    or [N,T] in cases). per_line: order_fixed_cost per item-day with an
+    order. per_store_delivery: store_fixed once per store-day with any
+    order, split equally over the items ordered that store-day."""
+    plan = np.asarray(plan)
+    if plan.ndim == 2:
+        plan = plan[None]
+    ordered = plan > 0                                          # [S, N, T]
+    if costs.fixed_mode == "per_line":
+        return (ordered * costs.fixed[None, :, None]).sum(2)
+    M = len(costs.store_fixed)
+    onehot = np.zeros((plan.shape[1], M))
+    onehot[np.arange(plan.shape[1]), costs.store_idx] = 1.0
+    n_in_store = np.einsum("snt,nm->smt", ordered.astype(float), onehot)
+    share = costs.store_fixed[None, :, None] / np.maximum(n_in_store, 1.0)
+    per_item = np.einsum("smt,nm->snt", share, onehot)
+    return (ordered * per_item).sum(2)
+
+
+def terminal_charge(stock: np.ndarray, on_order: np.ndarray | None,
+                    costs: SimCosts) -> np.ndarray:
+    """Expected spoilage cost [S, N] of the stock left after the window.
+
+    stock [S, N, L] (index = age after the last day) plus `on_order` [S, N]
+    units still in the pipeline (they arrive fresh). FIFO sell-through at
+    the series' mean daily demand d: a unit of age a can be sold on the next
+    r_a = shelf_life - a days, so the units of age >= a beyond d * r_a are
+    expected to expire. Charge = spoilage cost x expected expiring units.
+    """
+    S, N, L = stock.shape
+    st = stock.copy()
+    if on_order is not None:
+        st[:, :, 0] += on_order
+    age = np.arange(L)[None, :]
+    r = np.clip(costs.shelf_life[:, None] - age, 0, None)        # [N, L]
+    cum_old = np.cumsum(st[:, :, ::-1], axis=2)[:, :, ::-1]      # age >= a
+    d = costs.mean_demand[None, :, None]
+    exp_spoil = np.clip(cum_old - d * r[None], 0, st)
+    return (exp_spoil * costs.spoilage[None, :, None]).sum(2)
+
+
 def simulate(plan: np.ndarray, demand: np.ndarray, init_stock: np.ndarray,
              costs: SimCosts, limits: SimLimits,
              return_detail: bool = False) -> dict[str, Any]:
@@ -626,6 +746,7 @@ def simulate(plan: np.ndarray, demand: np.ndarray, init_stock: np.ndarray,
     if plan.shape != (N, T):
         raise ValueError(f"plan shape {plan.shape} != {(N, T)}")
     units = plan * costs.case_pack[:, None]                     # [N, T]
+    lead = int(costs.lead_time)
     L = int(costs.shelf_life.max())
     age = np.arange(L)
     expire_mask = age[None, :] >= (costs.shelf_life[:, None] - 1)   # [N, L]
@@ -633,24 +754,33 @@ def simulate(plan: np.ndarray, demand: np.ndarray, init_stock: np.ndarray,
     onehot = np.zeros((N, M))
     onehot[np.arange(N), costs.store_idx] = 1.0
 
-    stock = np.zeros((S, N, L))
-    stock[:, :, 0] = init_stock
+    stock = init_buckets(init_stock, S, N, L)
     sold = np.zeros((S, N, T)); spoiled = np.zeros((S, N, T))
     hold = np.zeros((S, N, T)); onhand = np.zeros((S, N, T))
+    # orders placed on day t arrive on day t + lead (nothing arrives before
+    # day `lead`; orders placed in the last `lead` days arrive after the window)
+    arrive = np.zeros((N, T))
+    arrive[:, lead:] = units[:, :T - lead] if lead else units
     for t in range(T):
         stock, onhand[:, :, t], sold[:, :, t], spoiled[:, :, t], \
-            hold[:, :, t] = day_step(stock, units[:, t], demand[:, :, t],
+            hold[:, :, t] = day_step(stock, arrive[:, t], demand[:, :, t],
                                      expire_mask)
     lost = demand - sold
+    on_order = (np.broadcast_to(units[:, T - lead:].sum(1), (S, N)).copy()
+                if lead else None)
 
     purchase_spend = float((units * costs.unit_cost[:, None]).sum())
-    fixed = ((plan > 0) * costs.fixed[:, None]).sum()
+    fixed = fixed_cost_per_series(plan, costs).sum()
     br = {
         "fixed": np.full(S, fixed),
         "holding": (hold * costs.holding[None, :, None]).sum((1, 2)),
         "stockout": (lost * costs.stockout[None, :, None]).sum((1, 2)),
         "spoilage": (spoiled * costs.spoilage[None, :, None]).sum((1, 2)),
     }
+    term = None
+    if costs.terminal_value:
+        term = terminal_charge(stock, on_order, costs)          # [S, N]
+        br["spoilage"] = br["spoilage"] + term.sum(1)
     per_scn = sum(br.values())
 
     spend = onehot.T @ (units * costs.unit_cost[:, None])       # [M, T]
@@ -672,8 +802,9 @@ def simulate(plan: np.ndarray, demand: np.ndarray, init_stock: np.ndarray,
     }
     if return_detail:
         out.update(sold=sold, lost=lost, spoiled=spoiled,
-                   received=np.broadcast_to(units, (S, N, T)),
-                   end_stock=stock.sum(2), onhand=onhand)
+                   received=np.broadcast_to(arrive, (S, N, T)),
+                   end_stock=stock.sum(2), onhand=onhand, end_buckets=stock,
+                   on_order=on_order)
     return out
 
 
@@ -718,19 +849,41 @@ def forecast_plan(forecast: np.ndarray, costs: SimCosts) -> np.ndarray:
     return np.ceil(forecast / costs.case_pack[:, None]).astype(int)
 
 
-def load_sim_setup(window: int = 1):
+def window_cost_table(features: pd.DataFrame, cfg: dict[str, Any],
+                      window_dates) -> pd.DataFrame:
+    """Cost table for a planning window under `cfg['price_basis']`:
+    'window' = prices valid on the window's first day (its own sell-price
+    week), 'last_known' = prices of the last data day (the old behaviour)."""
+    if cfg.get("price_basis", "last_known") == "window":
+        day = pd.Timestamp(str(window_dates[0]))
+    else:
+        day = features["date"].max()
+    return build_cost_table(features, cfg, day)
+
+
+def load_sim_setup(window: int = 1, features: pd.DataFrame | None = None,
+                   cost_over: dict | None = None,
+                   sim_over: dict | None = None):
     """Load everything the simulator needs for one planning window.
 
     Returns (costs, limits, init_stock, win) where win is the npz dict with
-    scenarios_opt/_eval, forecast, actual and series.
+    scenarios_opt/_eval, forecast, actual and series. `cost_over` overrides
+    keys of the config costs block (limits are then recomputed from the
+    train split), `sim_over` keys of the config sim block.
     """
-    z = np.load(SCENARIO_DIR / f"window_{window}.npz", allow_pickle=True)
+    z = np.load(scenario_dir() / f"window_{window}.npz", allow_pickle=True)
     win = {k: z[k] for k in z.files}
     series = [tuple(x.split("|")) for x in win["series"]]
-    cost_table = pd.read_csv(COST_TABLE_PATH)
-    limits_df = pd.read_csv(STORE_LIMITS_PATH)
-    features = pd.read_parquet(FEATURES_PATH)
-    costs, limits = build_sim_inputs(series, cost_table, limits_df)
+    if features is None:
+        features = pd.read_parquet(FEATURES_PATH)
+    cfg = load_cost_config()
+    cfg.update(cost_over or {})
+    sim_cfg = {**load_sim_config(), **(sim_over or {})}
+    cost_table = window_cost_table(features, cfg, win["dates"])
+    limits_df = (compute_store_limits(features, cfg) if cost_over
+                 else pd.read_csv(STORE_LIMITS_PATH))
+    costs, limits = build_sim_inputs(series, cost_table, limits_df, cfg,
+                                     sim_cfg, features)
     return costs, limits, initial_stock(features, series), win
 
 
@@ -841,6 +994,61 @@ def run_sim_checks() -> bool:
         simulate(fp, opt, init, costs, limits)
     ms = (time.perf_counter() - t0) / 20 * 1000
     check("9 200 scenarios in < 50 ms", ms < 50, f"{ms:.1f} ms")
+
+    # 10-13 optional modelling flags (Tasks 7 and 8), tiny hand-checkable set-up
+    one2 = SimCosts(*(np.array([v]) for v in (2.0, 0.1, 1.0, 2.0, 1.0)),
+                    case_pack=np.array([6.0]), shelf_life=np.array([2]),
+                    store_idx=np.array([0]))
+    big2 = SimLimits(np.array([1e9]), np.array([1e9]), ("X",))
+    dem = np.array([[[4.0, 3.0, 2.0]]])
+    pl = np.array([[1, 1, 1]])
+    lag = replace(one2, lead_time=1)
+    rl = simulate(pl, dem, np.array([5.0]), lag, big2, True)
+    check("10 lead time 1: order of day t arrives on day t+1, nothing on day "
+          "0, units conserved (last order stays on order)",
+          np.allclose(rl["received"][0, 0], [0, 6, 6])
+          and np.isclose(5 + rl["received"].sum() + 0,
+                         rl["sold"].sum() + rl["spoiled"].sum()
+                         + rl["end_stock"].sum())
+          and np.isclose(rl["on_order"].sum(), 6))
+    two = SimCosts(unit_cost=np.array([2.0, 2.0]), holding=np.array([.1, .1]),
+                   stockout=np.array([1.0, 1.0]),
+                   spoilage=np.array([2.0, 2.0]), fixed=np.array([1.0, 1.0]),
+                   case_pack=np.array([6.0, 6.0]),
+                   shelf_life=np.array([5, 5]), store_idx=np.array([0, 0]))
+    pln = np.array([[1, 0, 0], [1, 1, 0]])        # 2 items, one store
+    dm = np.zeros((1, 2, 3))
+    f_line = simulate(pln, dm, np.zeros(2), two, big2)["cost_breakdown"]["fixed"]
+    f_store = simulate(pln, dm, np.zeros(2), replace(
+        two, fixed_mode="per_store_delivery", store_fixed=np.array([5.0])),
+        big2)["cost_breakdown"]["fixed"]
+    check("11 fixed cost modes: per_line charges 3 order lines (3.0); "
+          "per_store_delivery charges 2 store-days with an order (10.0)",
+          np.isclose(f_line, 3.0) and np.isclose(f_store, 10.0),
+          f"{f_line} / {f_store}")
+    ts = replace(one2, terminal_value=True, mean_demand=np.array([1.0]))
+    rt = simulate(np.array([[0, 1]]), np.zeros((1, 1, 2)), np.array([0.0]),
+                  ts, big2)
+    # day 2 receives 6 fresh units, no demand; shelf life 2: after the last
+    # day they are age 1 (1 sellable day left); mean demand 1/day -> 5 expire
+    base = simulate(np.array([[0, 1]]), np.zeros((1, 1, 2)), np.array([0.0]),
+                    one2, big2)
+    check("12 terminal value: expected spoilage of end stock is charged "
+          "(6 units, 1 sellable day left at 1/day -> 5 x spoilage 2 = 10)",
+          np.isclose(rt["mean_total_cost"] - base["mean_total_cost"], 10.0)
+          and np.isclose(base["mean_total_cost"],
+                         base["cost_breakdown"]["fixed"]
+                         + base["cost_breakdown"]["holding"]
+                         + base["cost_breakdown"]["spoilage"]),
+          f"extra {rt['mean_total_cost'] - base['mean_total_cost']:.2f}")
+    bk = np.zeros((1, 2)); bk[0, 0] = 3.0; bk[0, 1] = 2.0
+    ra = simulate(pl[:, :2], dem[:, :, :2], bk, one2, big2, True)
+    rb = simulate(pl[:, :2], dem[:, :, :2], np.array([5.0]), one2, big2, True)
+    check("13 age-bucketed opening stock (chained windows): 3 fresh + 2 aged "
+          "units == 5 fresh units except that the aged units expire first",
+          ra["spoiled"][0, 0].sum() >= rb["spoiled"][0, 0].sum()
+          and np.isclose(ra["sold"].sum() + ra["spoiled"].sum()
+                         + ra["end_stock"].sum(), 5 + 12))
 
     r = simulate(fp, ev, init, costs, limits)
     print("\nForecast plan (forecast rounded up to cases), window 1, "

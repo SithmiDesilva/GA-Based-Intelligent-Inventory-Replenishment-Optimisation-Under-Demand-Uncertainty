@@ -1,0 +1,6 @@
+rule,picks,actual_cost_mean_per_window_of_pick
+"pre-coded rule (used): lowest eval cost, 0.25% Occam",dept,155.66240748285182
+lowest eval-scenario cost (no Occam),dept,155.66240748285182
+lowest opt-scenario cost,item,157.20970919134888
+fewest genes (ties: lowest eval cost),dept,155.66240748285182
+lowest ACTUAL cost (hindsight; not a usable rule),dept,155.66240748285182
