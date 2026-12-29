@@ -147,3 +147,26 @@ def test_error_order_bad_items_and_date():
     r = client.post("/order", json={"store_id": "CA_1", "date": "2020-01-01",
                                     "on_hand": {}})
     assert r.status_code == 422
+
+
+def test_dashboard_page():
+    r = client.get("/")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert "Today's order" in r.text and "/static/app.js" in r.text
+    assert client.get("/static/app.js").status_code == 200
+
+
+def test_results_summary_keys():
+    r = client.get("/results/summary")
+    assert r.status_code == 200
+    j = r.json()
+    for k in ("final_variant", "weeks", "actual_cost_by_window", "genes_vs_cost",
+              "joint_replenishment", "headline_stats", "tuned_rule_params"):
+        assert k in j, k
+    assert len(j["weeks"]) == 4
+    methods = {row["method"] for row in j["actual_cost_by_window"]}
+    assert {"rule_z_fixed", "tuned_shared", f"ga:{j['final_variant']}"} <= methods
+    assert {"main", "store_delivery", "budget1.2"} <= {
+        row["setting"] for row in j["joint_replenishment"]}
+    assert all(row["test"].startswith("actual_demand") for row in j["headline_stats"])
