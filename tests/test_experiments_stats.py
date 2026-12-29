@@ -36,7 +36,7 @@ def test_selection_never_reads_actual_cost():
         for w in ex.WINDOWS:
             rows.append({"setting": "main", "method": f"ga:{v}", "window": w,
                          "seed": 1, "opt_cost": 150.0,
-                         "in_sample_scenario_cost": ev,
+                         "heldout_eval_scenario_cost": ev,
                          "actual_cost": {"series": 1, "dept": 999,
                                          "item": 0}[v]})
     runs = pd.DataFrame(rows)
