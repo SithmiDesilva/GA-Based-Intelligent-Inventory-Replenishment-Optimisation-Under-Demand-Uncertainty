@@ -170,6 +170,8 @@ html, body { background: var(--bg); }
 .dash .stat .value { font-size: 32px; font-weight: 600; letter-spacing: -.02em; margin: 4px 0 2px; }
 .dash .stat .sub { font-size: 13px; color: var(--ink-2); }
 .dash .stat .takeaway { font-size: 14px; margin: 8px 0 0; }
+.dash .stat.real { border-left: 4px solid var(--accent); }
+.dash p.hint.note { margin: -12px 0 24px; }
 .dash .good { color: var(--good); }
 .dash .muted { color: var(--ink-2); }
 
