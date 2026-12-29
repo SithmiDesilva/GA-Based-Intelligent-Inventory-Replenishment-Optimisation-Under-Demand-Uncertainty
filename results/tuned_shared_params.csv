@@ -1,0 +1,13 @@
+setting,window,z,cover,cover_at_upper_bound,z_at_bound
+budget1.2,1,0.5,3.0,True,False
+budget1.2,2,0.75,3.0,True,False
+budget1.2,3,0.5,2.75,False,False
+budget1.2,4,0.75,3.0,True,False
+main,1,0.75,3.0,True,False
+main,2,0.75,2.75,False,False
+main,3,1.0,3.0,True,False
+main,4,1.0,3.0,True,False
+store_delivery,1,2.25,1.25,False,False
+store_delivery,2,2.0,1.25,False,False
+store_delivery,3,1.75,1.5,False,False
+store_delivery,4,2.25,1.25,False,False

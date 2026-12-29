@@ -145,7 +145,7 @@ Newsvendor: z_i = Phi^-1(CR), CR = underage / (underage + overage); underage = s
 
 ## 5. Final summary
 
-results/final_summary.csv has window x method x (eval, actual) with all cost components, purchase spend, fill rate, lost and spoiled units. Figures: main_total_cost.png, cost_components_stacked.png, fill_rate.png, policy_params_heatmap.png, method_convergence.png, sensitivity.png, uncertainty.png (results/figures/).
+results/final_summary.csv has window x method x (eval, actual) with all cost components, purchase spend, fill rate, lost and spoiled units. Figures: main_total_cost.png, cost_components_stacked.png, fill_rate.png, policy_params_heatmap.png, method_convergence.png, sensitivity.png, uncertainty.png (results/legacy_shared_split/figures/).
 
 **Interpretation**
 - Ranking is the same in every window on the eval scenarios: policy GA < baseline << open-loop GA.
