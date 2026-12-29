@@ -80,13 +80,16 @@
       </div>
 
       <div class="cards" id="plan-cards">
-        <div class="card stat"><div class="label">Expected cost for the week</div>
+        <div class="card stat"><div class="label">Expected cost for the week, on 1,000 simulated weeks</div>
           <div class="value" id="plan-cost">–</div><div class="sub" id="plan-cost-range">&nbsp;</div></div>
-        <div class="card stat"><div class="label">Demand met from stock (fill rate)</div>
+        <div class="card stat"><div class="label">Demand met from stock (fill rate), on 1,000 simulated weeks</div>
           <div class="value" id="plan-fill">–</div><div class="sub">Share of customer demand served</div></div>
-        <div class="card stat"><div class="label">Cost vs basic rule</div>
+        <div class="card stat"><div class="label">Cost vs basic rule, on 1,000 simulated weeks</div>
           <div class="value" id="plan-saving">–</div><div class="sub" id="plan-saving-sub">&nbsp;</div></div>
+        <div class="card stat real"><div class="label">Cost on the real demand of this week</div>
+          <div class="value" id="plan-real">–</div><div class="sub" id="plan-real-sub">&nbsp;</div></div>
       </div>
+      <p class="hint note" id="plan-note">Simulated weeks are a planning estimate; the real-demand cost is what actually happened.</p>
 
       <div class="card">
         <h3>Where the money goes</h3>
