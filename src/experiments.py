@@ -229,8 +229,9 @@ def paired_series_tests(costs: dict[str, np.ndarray],
 
 def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
                rng: np.random.Generator) -> dict[str, Any]:
-    """In-sample scenario cost: per-scenario costs a (candidate) vs b
-    (reference); positive difference = a is cheaper. SECONDARY result."""
+    """Held-out eval scenario cost: per-scenario costs a (candidate) vs b
+    (reference) on the eval scenarios, which are disjoint from the opt
+    scenarios; positive difference = a is cheaper. SECONDARY result."""
     d = b - a
     boot = d[rng.integers(0, len(d), (10000, len(d)))].mean(1)
     try:
@@ -238,7 +239,7 @@ def paired_row(window: int, name: str, a: np.ndarray, b: np.ndarray,
         stat, p = float(w.statistic), float(w.pvalue)
     except ValueError:
         stat, p = np.nan, 1.0
-    return {"test": "in-sample scenario cost (eval scenarios)",
+    return {"test": "held-out eval scenario cost",
             "window": window, "comparison": name, "n": len(d),
             "mean_cost_a": a.mean(), "mean_cost_b": b.mean(),
             "mean_diff_b_minus_a": d.mean(),
@@ -497,7 +498,7 @@ def runs_table(cache: dict) -> pd.DataFrame:
             "n_genes": r.get("n_genes", np.nan),
             "evals": be.get(m, r["n_evals"]),
             "opt_cost": r["opt_cost"],
-            "in_sample_scenario_cost": r["eval_cost"],
+            "heldout_eval_scenario_cost": r["eval_cost"],
             "eval_p5": r["eval_p5"], "eval_p95": r["eval_p95"],
             "eval_fill": r["eval_fill"], "actual_cost": r["actual_cost"],
             "actual_fill": r["actual_fill"],
@@ -518,13 +519,13 @@ def select_final_variant(runs: pd.DataFrame) -> tuple[str, pd.DataFrame]:
     equally small chromosomes go to the lower eval cost."""
     g = runs[(runs.setting == "main") & runs.method.str.startswith("ga:")]
     per = (g.groupby(["method", "window"])[["opt_cost",
-                                            "in_sample_scenario_cost"]]
+                                            "heldout_eval_scenario_cost"]]
            .mean().groupby("method").mean())
     per["variant"] = [m[3:] for m in per.index]
     per["n_genes"] = per["variant"].map(N_GENES)
-    best = per["in_sample_scenario_cost"].min()
-    ok = per[per["in_sample_scenario_cost"] <= best * 1.0025]
-    pick = ok.sort_values(["n_genes", "in_sample_scenario_cost"]).iloc[0]
+    best = per["heldout_eval_scenario_cost"].min()
+    ok = per[per["heldout_eval_scenario_cost"] <= best * 1.0025]
+    pick = ok.sort_values(["n_genes", "heldout_eval_scenario_cost"]).iloc[0]
     per["selected"] = per["variant"] == pick["variant"]
     return str(pick["variant"]), per.reset_index().rename(
         columns={"method": "method_id"})
@@ -542,10 +543,10 @@ def posthoc_rules(runs: pd.DataFrame) -> pd.DataFrame:
     per = per.set_index("method_id")
     per["actual_cost"] = act
     by = lambda c: per.sort_values([c, "n_genes"]).iloc[0]  # noqa: E731
-    fewest = per.sort_values(["n_genes", "in_sample_scenario_cost"]).iloc[0]
+    fewest = per.sort_values(["n_genes", "heldout_eval_scenario_cost"]).iloc[0]
     rows = [("pre-coded rule (used): lowest eval cost, 0.25% Occam", final),
             ("lowest eval-scenario cost (no Occam)",
-             by("in_sample_scenario_cost")["variant"]),
+             by("heldout_eval_scenario_cost")["variant"]),
             ("lowest opt-scenario cost", by("opt_cost")["variant"]),
             ("fewest genes (ties: lowest eval cost)", fewest["variant"]),
             ("lowest ACTUAL cost (hindsight; not a usable rule)",
@@ -667,9 +668,9 @@ def actual_table(cache: dict, setting: str, methods: list[str]
 
 
 def bias_variance_table(runs: pd.DataFrame) -> pd.DataFrame:
-    """Number of genes vs opt / in-sample scenario / actual cost (Task 4)."""
+    """Number of genes vs opt / held-out eval scenario / actual cost (Task 4)."""
     g = runs[(runs.setting == "main") & runs.method.str.startswith("ga:")]
-    cols = ["opt_cost", "in_sample_scenario_cost", "actual_cost"]
+    cols = ["opt_cost", "heldout_eval_scenario_cost", "actual_cost"]
     # mean over seeds within a window, then over windows (window 1 has more
     # seeds; this weights every window equally, as in the selection rule)
     t = g.groupby(["method", "window"])[cols].mean().groupby("method").mean()
@@ -688,8 +689,9 @@ def bias_variance_table(runs: pd.DataFrame) -> pd.DataFrame:
 
 
 def stats_tables(cache: dict, final: str) -> pd.DataFrame:
-    """stats_tests.csv: primary actual-demand per-series tests, then the
-    in-sample scenario-level tests."""
+    """stats_tests.csv: primary actual-demand per-series tests (setting
+    'main'), the same tests for the Task-8 settings (GA dept / item vs
+    tuned_shared), then the held-out eval scenario-level tests."""
     names = {"rule_z_fixed": "rule_z_fixed", "tuned_shared": "tuned_shared",
              "hill": "hill", "spsa": "spsa", "powell": "powell"}
     for v in GA_VARIANTS:
@@ -708,6 +710,8 @@ def stats_tables(cache: dict, final: str) -> pd.DataFrame:
               if k.startswith("ga_") and k != fin]
     stores = [v.split("|")[1] for v in ga.GAContext(1).win["series"]]
     prim = paired_series_tests(series_cost, pairs, stores=stores)
+    prim.insert(1, "setting", "main")
+    joint = joint_series_tests(cache, final, stores)
     rng = np.random.default_rng(0)
     rows = []
     for w in WINDOWS:
@@ -720,7 +724,59 @@ def stats_tables(cache: dict, final: str) -> pd.DataFrame:
                             eva["rule"], rng),
                  paired_row(w, "tuned_shared vs rule_z_fixed", eva["shared"],
                             eva["rule"], rng)]
-    return pd.concat([prim, pd.DataFrame(rows)], ignore_index=True)
+    sc = pd.DataFrame(rows)
+    sc.insert(1, "setting", "main")
+    return pd.concat([prim, joint, sc], ignore_index=True)
+
+
+JOINT_TEST_VARIANTS = ("dept", "item")
+
+
+def joint_series_tests(cache: dict, final: str, stores: list[str]
+                       ) -> pd.DataFrame:
+    """Paired actual-demand tests for the Task-8 settings (store_delivery,
+    budget1.2): GA dept / item vs tuned_shared, same method as the primary
+    test (per GA variant and window the run with the lowest opt cost among
+    seeds 1-3). Empty if those settings were not run."""
+    out = []
+    for setting in ("store_delivery", "budget1.2"):
+        names = {"tuned_shared": "tuned_shared"}
+        for v in dict.fromkeys([final, *JOINT_TEST_VARIANTS]):
+            if all(any(k[:3] == (setting, f"ga:{v}", w) for k in cache)
+                   for w in JOINT_WINDOWS):
+                names[f"ga_{v}"] = f"ga:{v}"
+        if len(names) < 2 or not all(
+                any(k[:3] == (setting, "tuned_shared", w) for k in cache)
+                for w in JOINT_WINDOWS):
+            continue
+        cost = {lab: np.array([best_by_opt(cache, setting, m, w)
+                               ["actual_series"] for w in JOINT_WINDOWS])
+                for lab, m in names.items()}
+        t = paired_series_tests(cost, [(k, "tuned_shared") for k in names
+                                       if k != "tuned_shared"],
+                                stores=stores)
+        t["test"] = "actual_demand_per_series (joint setting)"
+        t.insert(1, "setting", setting)
+        out.append(t)
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+
+def cover_bound_table(cache: dict) -> pd.DataFrame:
+    """tuned_shared's chosen (z, cover) per setting and window, and whether
+    each sits on the edge of its grid (the GA uses the same cover range)."""
+    g = bl.load_baseline_config()["tuned_shared"]
+    rows = []
+    for (st, m, w, s), r in sorted(cache.items(), key=lambda kv: str(kv[0])):
+        if m == "tuned_shared":
+            rows.append({"setting": st, "window": w, "z": r["shared_z"],
+                         "cover": r["shared_cover"],
+                         "cover_at_upper_bound": bool(np.isclose(
+                             r["shared_cover"], g["cover_grid"]["stop"])),
+                         "z_at_bound": bool(
+                             np.isclose(r["shared_z"], g["z_grid"]["stop"])
+                             or np.isclose(r["shared_z"],
+                                           g["z_grid"]["start"]))})
+    return pd.DataFrame(rows)
 
 
 def joint_table(runs: pd.DataFrame, final: str) -> pd.DataFrame:
@@ -734,13 +790,13 @@ def joint_table(runs: pd.DataFrame, final: str) -> pd.DataFrame:
             + ["hill", "spsa", "powell"])
     g = g[g.method.isin(keep)]
     grp = g.groupby(["setting", "method", "seed"])
-    tot = grp[["opt_cost", "in_sample_scenario_cost", "actual_cost",
+    tot = grp[["opt_cost", "heldout_eval_scenario_cost", "actual_cost",
                "actual_fixed"]].sum()
     tot = tot[grp["window"].nunique() == len(JOINT_WINDOWS)].reset_index()
     out = (tot.groupby(["setting", "method"], observed=True)
            .agg(n_seeds=("seed", "nunique"), opt_mean=("opt_cost", "mean"),
-                scenario_mean=("in_sample_scenario_cost", "mean"),
-                scenario_std=("in_sample_scenario_cost", "std"),
+                heldout_eval_mean=("heldout_eval_scenario_cost", "mean"),
+                heldout_eval_std=("heldout_eval_scenario_cost", "std"),
                 actual_mean=("actual_cost", "mean"),
                 actual_std=("actual_cost", "std"),
                 actual_min=("actual_cost", "min"),
@@ -752,9 +808,9 @@ def joint_table(runs: pd.DataFrame, final: str) -> pd.DataFrame:
     out = out.sort_values(["setting", "method"]).reset_index(drop=True)
     for st in out.setting.unique():
         m = out.setting == st
-        ref = out[m & (out.method == "tuned_shared")]["scenario_mean"].iloc[0]
-        out.loc[m, "scenario_vs_tuned_shared_pct"] = (
-            100 * (ref - out.loc[m, "scenario_mean"]) / ref)
+        ref = out[m & (out.method == "tuned_shared")]["heldout_eval_mean"].iloc[0]
+        out.loc[m, "heldout_eval_vs_tuned_shared_pct"] = (
+            100 * (ref - out.loc[m, "heldout_eval_mean"]) / ref)
         refa = out[m & (out.method == "tuned_shared")]["actual_mean"].iloc[0]
         out.loc[m, "actual_vs_tuned_shared_pct"] = (
             100 * (refa - out.loc[m, "actual_mean"]) / refa)
@@ -766,7 +822,8 @@ def joint_table(runs: pd.DataFrame, final: str) -> pd.DataFrame:
 def write_policy_params(cache: dict, final: str) -> None:
     """Per-series parameters of the saved best (by opt cost) policies for the
     API fast path: results/ga_policy_params_<variant>_w<k>.csv and, for the
-    final variant, results/ga_policy_params_w<k>.csv."""
+    final variant, results/ga_policy_params_w<k>.csv; hill-climber genes in
+    results/hill_policy_genes.csv."""
     for w in WINDOWS:
         ctx = make_ctx({"window": w})
         for v in GA_VARIANTS:
@@ -775,6 +832,13 @@ def write_policy_params(cache: dict, final: str) -> None:
             t.to_csv(RESULTS / f"ga_policy_params_{v}_w{w}.csv", index=False)
             if v == final:
                 t.to_csv(RESULTS / f"ga_policy_params_w{w}.csv", index=False)
+    # hill-climber genes per (window, seed) for the API's saved path, so the
+    # API does not need the large experiments_cache.pkl
+    rows = [{"window": w, "seed": s, **{f"x{i}": v for i, v in
+                                        enumerate(r["x"])}}
+            for (st, m, w, s), r in sorted(cache.items(), key=str)
+            if st == "main" and m == "hill"]
+    pd.DataFrame(rows).to_csv(RESULTS / "hill_policy_genes.csv", index=False)
 
 
 # =============================================================== figures
@@ -816,8 +880,8 @@ def make_figures(cache: dict, runs: pd.DataFrame, final: str) -> None:
     for key, ref, lab, col in (
             ("opt_cost_mean_per_window", "opt_cost", "opt scenarios",
              "#5B8DB8"),
-            ("in_sample_scenario_cost_mean_per_window",
-             "in_sample_scenario_cost", "in-sample scenario (eval)",
+            ("heldout_eval_scenario_cost_mean_per_window",
+             "heldout_eval_scenario_cost", "held-out eval scenarios",
              "#5FA37E"),
             ("actual_cost_mean_per_window", "actual_cost", "actual demand",
              "#C97B5D")):
@@ -923,7 +987,18 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
     old_p = RESULTS / "scenario_overlap_shared.csv"
     ov_old = pd.read_csv(old_p) if old_p.exists() else None
     st = pd.read_csv(RESULTS / "stats_tests.csv")
-    prim = st[st.test.str.startswith("actual_demand")]
+    prim = st[st.test.str.startswith("actual_demand")
+              & (st.setting == "main")]
+    jst = st[st.test == "actual_demand_per_series (joint setting)"]
+    prim, jst = prim.copy(), jst.copy()
+    for t in (prim, jst):
+        t["store_windows_a_cheaper"] = [
+            f"{int(a)}/{int(n)}" for a, n in zip(t.store_windows_a_cheaper,
+                                                 t.store_window_pairs)]
+    cbt = pd.read_csv(RESULTS / "tuned_shared_params.csv")
+    lim = cbt[cbt.setting.isin(["main", "budget1.2"])]
+    lim_all = cbt[cbt.setting == "store_delivery"]
+    cover_hi = bl.load_baseline_config()["tuned_shared"]["cover_grid"]["stop"]
     ms = main_methods(cache)
     at = actual_table(cache, "main", ms)
     at["method"] = at["method"].map(lambda m: LABEL.get(m, m))
@@ -932,7 +1007,7 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
     post = pd.read_csv(RESULTS / "ga_variant_posthoc_rules.csv")
     bv = bias_variance_table(runs)
     bv_show = bv[["variant", "n_genes", "opt_cost_mean_per_window",
-                  "in_sample_scenario_cost_mean_per_window",
+                  "heldout_eval_scenario_cost_mean_per_window",
                   "actual_cost_mean_per_window", "actual_cost_seed_std",
                   "actual_minus_opt_gap"]]
     cb = []
@@ -1033,8 +1108,8 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
           "genes indicates overfitting to the optimisation scenarios).", "",
           _md(bv_show), "",
           f"tuned_shared (2 parameters per window) for reference: opt "
-          f"{bv.attrs['shared']['opt_cost']:.2f}, in-sample scenario "
-          f"{bv.attrs['shared']['in_sample_scenario_cost']:.2f}, actual "
+          f"{bv.attrs['shared']['opt_cost']:.2f}, held-out eval scenario "
+          f"{bv.attrs['shared']['heldout_eval_scenario_cost']:.2f}, actual "
           f"{bv.attrs['shared']['actual_cost']:.2f}. The shrinkage penalty "
           "is lambda x mean((z_i - mean z)^2 + (cover_i - mean cover)^2) in "
           "cost units (for `dept_seeded`: towards the window's tuned_shared "
@@ -1051,14 +1126,14 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
           f"with the baseline, budget {cfg['max_evals']} evaluations per "
           "run. These come from the earlier tuning experiment, which was "
           "run on the old (shared-split) scenarios and was not repeated.", "",
-          "Rule: the variant with the lowest in-sample scenario (disjoint "
-          "evaluation) cost, averaged over seeds and windows; a variant "
+          "Rule: the variant with the lowest held-out eval scenario "
+          "cost (eval scenarios are disjoint from the opt scenarios), averaged over seeds and windows; a variant "
           "within 0.25% of the best is replaced by the one with fewer "
           "genes. Actual demand plays no role. The rule was coded before any "
           "actual-demand result of the new pipeline was seen and was not "
           "changed afterwards.", "",
           _md(sel[["variant", "n_genes", "opt_cost",
-                   "in_sample_scenario_cost", "selected"]]), "",
+                   "heldout_eval_scenario_cost", "selected"]]), "",
           "**Post-hoc sensitivity check (NOT the selection).** What other "
           "candidate rules would have picked; the last row uses actual "
           "demand and is shown only to make the gap visible:", "",
@@ -1102,10 +1177,28 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
               "same fixed spend as under per_line (see config). "
               "`budget1.2`: daily_budget_ratio 1.2.", "",
               _md(joint[["setting", "method", "n_seeds", "opt_mean",
-                         "scenario_mean", "scenario_std", "actual_mean",
+                         "heldout_eval_mean", "heldout_eval_std", "actual_mean",
                          "actual_std", "actual_min", "actual_max",
-                         "scenario_vs_tuned_shared_pct",
+                         "heldout_eval_vs_tuned_shared_pct",
                          "actual_vs_tuned_shared_pct"]]), ""]
+        if len(jst):
+            L += ["Paired tests on actual-demand cost in these settings "
+                  "(same method as section 2: per window the GA run with "
+                  "the lowest opt cost among seeds 1-3, so the GA totals can "
+                  "differ from the seed means above; Wilcoxon over 30 series "
+                  "x 4 windows = 120 pairs, CI resamples series; > 0: GA "
+                  "cheaper):", "",
+                  _md(jst[["setting", "comparison", "total_cost_a",
+                           "total_cost_b", "improvement_pct", "ci95_low_pct",
+                           "ci95_high_pct", "wilcoxon_p",
+                           "store_windows_a_cheaper",
+                           "wilcoxon_p_store_windows",
+                           "window_totals_a_cheaper",
+                           "wilcoxon_p_window_totals"]], ".3f"), "",
+                  "Per-window difference (tuned_shared cost - GA cost):", "",
+                  _md(jst[["setting", "comparison"]
+                          + [f"diff_b_minus_a_window{w}"
+                             for w in JOINT_WINDOWS]]), ""]
     L += ["## 8. Limitations", "",
           "- Only 22 distinct evaluation blocks per store (28 validation "
           "days): scenario-level statistics are weak, and conclusions rest "
@@ -1133,6 +1226,15 @@ def write_report(cache: dict, runs: pd.DataFrame, final: str,
           "experiment; it is a candidate under the same pre-coded selection "
           "rule (which did not pick it), and it was not run under the Task-8 "
           "settings (those cover the selected `dept` variant and `item`).",
+          f"- tuned_shared chose cover = {cover_hi:g} (the upper bound of "
+          f"the cover range [1, {cover_hi:g}]) in "
+          f"{int(lim.cover_at_upper_bound.sum())} of {len(lim)} main / "
+          f"budget1.2 windows (store_delivery: "
+          f"{int(lim_all.cover_at_upper_bound.sum())} of {len(lim_all)}). "
+          "All methods share this range, so the bound was often active and "
+          "results could change with a wider range; it was not "
+          "widened because that would mean changing the design after "
+          "seeing results (choices in `results/tuned_shared_params.csv`).",
           "- Powell stops when its own convergence test is met, so it used "
           "fewer evaluations than the 5,860 budget in some windows.",
           "- Not re-run under the new scenarios: the cost-ratio sensitivity "
@@ -1162,6 +1264,8 @@ def run_analyse() -> str:
                                      index=False)
     stats_tables(cache, final).to_csv(RESULTS / "stats_tests.csv",
                                       index=False)
+    cover_bound_table(cache).to_csv(RESULTS / "tuned_shared_params.csv",
+                                    index=False)
     posthoc_rules(runs).to_csv(RESULTS / "ga_variant_posthoc_rules.csv",
                                index=False)
     calibration_table().to_csv(RESULTS / "scenario_calibration.csv",
@@ -1175,7 +1279,7 @@ def run_analyse() -> str:
     (g.groupby(["method", "window"])
       .agg(seeds=("seed", "nunique"), evals=("evals", "mean"),
            opt_mean=("opt_cost", "mean"), opt_std=("opt_cost", "std"),
-           scenario_mean=("in_sample_scenario_cost", "mean"),
+           heldout_eval_mean=("heldout_eval_scenario_cost", "mean"),
            actual_mean=("actual_cost", "mean"),
            actual_std=("actual_cost", "std"),
            actual_min=("actual_cost", "min"),
@@ -1187,7 +1291,7 @@ def run_analyse() -> str:
         for m in ("rule_z_fixed", "tuned_shared", f"ga:{final}"):
             r = best_by_opt(cache, "main", m, w)
             rows.append({"window": w, "method": m, "opt_cost": r["opt_cost"],
-                         "in_sample_scenario_cost": r["eval_cost"],
+                         "heldout_eval_scenario_cost": r["eval_cost"],
                          "actual_cost": r["actual_cost"],
                          "actual_fill": r["actual_fill"],
                          **{f"actual_{k}": v for k, v in
