@@ -49,21 +49,21 @@ Primary: Wilcoxon signed-rank over the 30 series x 4 windows = 120 paired costs;
 
 | comparison | n_pairs | total_cost_a | total_cost_b | improvement_pct | ci95_low_pct | ci95_high_pct | a_cheaper_series_pct | wilcoxon_p | store_windows_a_cheaper | wilcoxon_p_store_windows | window_totals_a_cheaper | wilcoxon_p_window_totals |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| ga_dept vs tuned_shared | 120.000 | 617.255 | 605.834 | -1.885 | -12.010 | 6.429 | 46.667 | 0.796 | 5.000 | 0.622 | 1/4 | 0.375 |
-| ga_dept vs rule_z_fixed | 120.000 | 617.255 | 718.510 | 14.092 | 4.287 | 23.612 | 73.333 | 2.03e-08 | 8.000 | 0.021 | 4/4 | 0.125 |
-| tuned_shared vs rule_z_fixed | 120.000 | 605.834 | 718.510 | 15.682 | 7.349 | 24.214 | 73.333 | 3.63e-08 | 11.000 | 0.007 | 4/4 | 0.125 |
-| hill vs tuned_shared | 120.000 | 598.195 | 605.834 | 1.261 | -7.542 | 10.281 | 37.500 | 0.325 | 8.000 | 0.850 | 3/4 | 0.875 |
-| spsa vs tuned_shared | 120.000 | 594.806 | 605.834 | 1.820 | -10.925 | 12.665 | 45.000 | 0.999 | 6.000 | 0.733 | 2/4 | 0.875 |
-| powell vs tuned_shared | 120.000 | 669.023 | 605.834 | -10.430 | -25.913 | 3.515 | 43.333 | 0.238 | 4.000 | 0.301 | 2/4 | 0.625 |
-| ga_dept vs hill | 120.000 | 617.255 | 598.195 | -3.186 | -14.503 | 6.066 | 52.500 | 0.410 | 4.000 | 0.470 | 1/4 | 0.625 |
-| ga_dept vs spsa | 120.000 | 617.255 | 594.806 | -3.774 | -17.799 | 9.065 | 48.333 | 0.991 | 4.000 | 0.424 | 1/4 | 0.625 |
-| ga_dept vs powell | 120.000 | 617.255 | 669.023 | 7.738 | -5.633 | 20.039 | 50.833 | 0.339 | 7.000 | 0.233 | 2/4 | 0.625 |
-| ga_series vs tuned_shared | 120.000 | 632.528 | 605.834 | -4.406 | -16.435 | 6.112 | 40.833 | 0.174 | 5.000 | 0.569 | 1/4 | 0.375 |
-| ga_item vs tuned_shared | 120.000 | 661.193 | 605.834 | -9.138 | -24.499 | 4.009 | 35.000 | 0.064 | 6.000 | 0.380 | 1/4 | 0.250 |
-| ga_store vs tuned_shared | 120.000 | 638.113 | 605.834 | -5.328 | -12.453 | 1.087 | 39.167 | 0.048 | 4.000 | 0.176 | 1/4 | 0.250 |
-| ga_series_lam0.5 vs tuned_shared | 120.000 | 628.646 | 605.834 | -3.765 | -15.058 | 7.269 | 33.333 | 0.010 | 5.000 | 0.970 | 1/4 | 0.625 |
-| ga_series_lam2 vs tuned_shared | 120.000 | 627.395 | 605.834 | -3.559 | -15.040 | 6.410 | 42.500 | 0.142 | 4.000 | 0.470 | 2/4 | 0.875 |
-| ga_dept_seeded vs tuned_shared | 120.000 | 611.365 | 605.834 | -0.913 | -11.118 | 7.336 | 52.500 | 0.566 | 5.000 | 0.733 | 2/4 | 0.875 |
+| ga_dept vs tuned_shared | 120.000 | 617.255 | 605.834 | -1.885 | -12.010 | 6.429 | 46.667 | 0.796 | 5/12 | 0.622 | 1/4 | 0.375 |
+| ga_dept vs rule_z_fixed | 120.000 | 617.255 | 718.510 | 14.092 | 4.287 | 23.612 | 73.333 | 2.03e-08 | 8/12 | 0.021 | 4/4 | 0.125 |
+| tuned_shared vs rule_z_fixed | 120.000 | 605.834 | 718.510 | 15.682 | 7.349 | 24.214 | 73.333 | 3.63e-08 | 11/12 | 0.007 | 4/4 | 0.125 |
+| hill vs tuned_shared | 120.000 | 598.195 | 605.834 | 1.261 | -7.542 | 10.281 | 37.500 | 0.325 | 8/12 | 0.850 | 3/4 | 0.875 |
+| spsa vs tuned_shared | 120.000 | 594.806 | 605.834 | 1.820 | -10.925 | 12.665 | 45.000 | 0.999 | 6/12 | 0.733 | 2/4 | 0.875 |
+| powell vs tuned_shared | 120.000 | 669.023 | 605.834 | -10.430 | -25.913 | 3.515 | 43.333 | 0.238 | 4/12 | 0.301 | 2/4 | 0.625 |
+| ga_dept vs hill | 120.000 | 617.255 | 598.195 | -3.186 | -14.503 | 6.066 | 52.500 | 0.410 | 4/12 | 0.470 | 1/4 | 0.625 |
+| ga_dept vs spsa | 120.000 | 617.255 | 594.806 | -3.774 | -17.799 | 9.065 | 48.333 | 0.991 | 4/12 | 0.424 | 1/4 | 0.625 |
+| ga_dept vs powell | 120.000 | 617.255 | 669.023 | 7.738 | -5.633 | 20.039 | 50.833 | 0.339 | 7/12 | 0.233 | 2/4 | 0.625 |
+| ga_series vs tuned_shared | 120.000 | 632.528 | 605.834 | -4.406 | -16.435 | 6.112 | 40.833 | 0.174 | 5/12 | 0.569 | 1/4 | 0.375 |
+| ga_item vs tuned_shared | 120.000 | 661.193 | 605.834 | -9.138 | -24.499 | 4.009 | 35.000 | 0.064 | 6/12 | 0.380 | 1/4 | 0.250 |
+| ga_store vs tuned_shared | 120.000 | 638.113 | 605.834 | -5.328 | -12.453 | 1.087 | 39.167 | 0.048 | 4/12 | 0.176 | 1/4 | 0.250 |
+| ga_series_lam0.5 vs tuned_shared | 120.000 | 628.646 | 605.834 | -3.765 | -15.058 | 7.269 | 33.333 | 0.010 | 5/12 | 0.970 | 1/4 | 0.625 |
+| ga_series_lam2 vs tuned_shared | 120.000 | 627.395 | 605.834 | -3.559 | -15.040 | 6.410 | 42.500 | 0.142 | 4/12 | 0.470 | 2/4 | 0.875 |
+| ga_dept_seeded vs tuned_shared | 120.000 | 611.365 | 605.834 | -0.913 | -11.118 | 7.336 | 52.500 | 0.566 | 5/12 | 0.733 | 2/4 | 0.875 |
 
 Per-window comparison (cost of the second method minus the first, on actual demand; > 0: first method cheaper):
 
@@ -93,7 +93,7 @@ Selected final GA variant: **dept** (6 genes). GA(dept) vs tuned_shared: -1.89% 
 
 Cost per window: mean over seeds within each window, then over windows; `actual_cost_seed_std` = seed std within a window, averaged over windows; `actual_minus_opt_gap` = actual - opt (a growing gap with more genes indicates overfitting to the optimisation scenarios).
 
-| variant | n_genes | opt_cost_mean_per_window | in_sample_scenario_cost_mean_per_window | actual_cost_mean_per_window | actual_cost_seed_std | actual_minus_opt_gap |
+| variant | n_genes | opt_cost_mean_per_window | heldout_eval_scenario_cost_mean_per_window | actual_cost_mean_per_window | actual_cost_seed_std | actual_minus_opt_gap |
 |---|---|---|---|---|---|---|
 | series_lam2 | 60 | 153.79 | 206.81 | 155.75 | 7.71 | 1.96 |
 | series_lam0.5 | 60 | 153.29 | 214.86 | 161.84 | 8.61 | 8.55 |
@@ -103,7 +103,7 @@ Cost per window: mean over seeds within each window, then over windows; `actual_
 | dept_seeded | 6 | 162.24 | 198.43 | 155.83 | 3.89 | -6.41 |
 | store | 6 | 160.28 | 203.06 | 158.27 | 5.64 | -2.01 |
 
-tuned_shared (2 parameters per window) for reference: opt 167.83, in-sample scenario 206.77, actual 151.46. The shrinkage penalty is lambda x mean((z_i - mean z)^2 + (cover_i - mean cover)^2) in cost units (for `dept_seeded`: towards the window's tuned_shared (z, cover) instead of the mean). `dept_seeded` is the extra experiment: dept genes, initial population seeded with tuned_shared's (z, cover), shrinkage lambda 2 towards it.
+tuned_shared (2 parameters per window) for reference: opt 167.83, held-out eval scenario 206.77, actual 151.46. The shrinkage penalty is lambda x mean((z_i - mean z)^2 + (cover_i - mean cover)^2) in cost units (for `dept_seeded`: towards the window's tuned_shared (z, cover) instead of the mean). `dept_seeded` is the extra experiment: dept genes, initial population seeded with tuned_shared's (z, cover), shrinkage lambda 2 towards it.
 
 ![genes vs cost](figures/genes_vs_cost.png)
 
@@ -111,9 +111,9 @@ tuned_shared (2 parameters per window) for reference: opt 167.83, in-sample scen
 
 GA settings (config `ga_policy`): population 40, SBX eta 5, polynomial mutation eta 20 with per-gene probability 5/n_genes, tournament 3, elitism 2, 10% seeded with the baseline, budget 5860 evaluations per run. These come from the earlier tuning experiment, which was run on the old (shared-split) scenarios and was not repeated.
 
-Rule: the variant with the lowest in-sample scenario (disjoint evaluation) cost, averaged over seeds and windows; a variant within 0.25% of the best is replaced by the one with fewer genes. Actual demand plays no role. The rule was coded before any actual-demand result of the new pipeline was seen and was not changed afterwards.
+Rule: the variant with the lowest held-out eval scenario cost (eval scenarios are disjoint from the opt scenarios), averaged over seeds and windows; a variant within 0.25% of the best is replaced by the one with fewer genes. Actual demand plays no role. The rule was coded before any actual-demand result of the new pipeline was seen and was not changed afterwards.
 
-| variant | n_genes | opt_cost | in_sample_scenario_cost | selected |
+| variant | n_genes | opt_cost | heldout_eval_scenario_cost | selected |
 |---|---|---|---|---|
 | dept | 6 | 162.29 | 198.33 | True |
 | dept_seeded | 6 | 162.24 | 198.43 | False |
@@ -198,7 +198,7 @@ The fixed ordering cost is 75% of the objective for rule_z_fixed, 72% for tuned_
 
 Windows 1-4 (totals over windows); mean and seed spread of 3 seeds (GA variants dept, item); `main` = the default setting on the same windows (GA seeds 1-3 only, so the spread is comparable). `store_delivery`: fixed cost 6.57 once per store-day with any order, calibrated so rule_z_fixed pays the same fixed spend as under per_line (see config). `budget1.2`: daily_budget_ratio 1.2.
 
-| setting | method | n_seeds | opt_mean | scenario_mean | scenario_std | actual_mean | actual_std | actual_min | actual_max | scenario_vs_tuned_shared_pct | actual_vs_tuned_shared_pct |
+| setting | method | n_seeds | opt_mean | heldout_eval_mean | heldout_eval_std | actual_mean | actual_std | actual_min | actual_max | heldout_eval_vs_tuned_shared_pct | actual_vs_tuned_shared_pct |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | main | rule_z_fixed | 1 | 736.35 | 798.56 |  | 718.51 |  | 718.51 | 718.51 | 3.45 | -18.60 |
 | main | tuned_shared | 1 | 671.31 | 827.08 |  | 605.83 |  | 605.83 | 605.83 | 0.00 | 0.00 |
@@ -222,6 +222,24 @@ Windows 1-4 (totals over windows); mean and seed spread of 3 seeds (GA variants 
 | budget1.2 | spsa | 3 | 926.32 | 1117.58 | 31.42 | 957.56 | 26.38 | 930.60 | 983.32 | -2.05 | -3.33 |
 | budget1.2 | powell | 1 | 975.36 | 1195.45 |  | 1031.80 |  | 1031.80 | 1031.80 | -9.16 | -11.34 |
 
+Paired tests on actual-demand cost in these settings (same method as section 2: per window the GA run with the lowest opt cost among seeds 1-3, so the GA totals can differ from the seed means above; Wilcoxon over 30 series x 4 windows = 120 pairs, CI resamples series; > 0: GA cheaper):
+
+| setting | comparison | total_cost_a | total_cost_b | improvement_pct | ci95_low_pct | ci95_high_pct | wilcoxon_p | store_windows_a_cheaper | wilcoxon_p_store_windows | window_totals_a_cheaper | wilcoxon_p_window_totals |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| store_delivery | ga_dept vs tuned_shared | 649.070 | 681.046 | 4.695 | 0.329 | 9.654 | 0.403 | 11/12 | 0.002 | 4/4 | 0.125 |
+| store_delivery | ga_item vs tuned_shared | 675.538 | 681.046 | 0.809 | -5.095 | 6.912 | 0.801 | 5/12 | 0.733 | 1/4 | 0.875 |
+| budget1.2 | ga_dept vs tuned_shared | 993.073 | 926.706 | -7.162 | -16.628 | 0.758 | 0.672 | 5/12 | 0.151 | 0/4 | 0.125 |
+| budget1.2 | ga_item vs tuned_shared | 906.461 | 926.706 | 2.185 | -7.027 | 10.764 | 0.060 | 5/12 | 0.910 | 2/4 | 1.000 |
+
+Per-window difference (tuned_shared cost - GA cost):
+
+| setting | comparison | diff_b_minus_a_window1 | diff_b_minus_a_window2 | diff_b_minus_a_window3 | diff_b_minus_a_window4 |
+|---|---|---|---|---|---|
+| store_delivery | ga_dept vs tuned_shared | 18.47 | 5.88 | 5.24 | 2.39 |
+| store_delivery | ga_item vs tuned_shared | -1.41 | 14.75 | -2.68 | -5.15 |
+| budget1.2 | ga_dept vs tuned_shared | -9.63 | -10.15 | -32.72 | -13.87 |
+| budget1.2 | ga_item vs tuned_shared | -7.01 | -8.68 | 34.45 | 1.49 |
+
 ## 8. Limitations
 
 - Only 22 distinct evaluation blocks per store (28 validation days): scenario-level statistics are weak, and conclusions rest on the actual demand of one 28-day test period (30 series, 4 windows).
@@ -231,6 +249,7 @@ Windows 1-4 (totals over windows); mean and seed spread of 3 seeds (GA variants 
 - The 120 series-window pairs of the primary test are not independent (series of a store share scenario blocks and constraints); the store-window and window-total tests are coarser but have little power (4 windows).
 - The tuned GA settings (population, SBX eta, mutation rate) come from tuning on the old shared-split scenarios and were not re-tuned.
 - `ga:dept_seeded` was added after the main design as an extra experiment; it is a candidate under the same pre-coded selection rule (which did not pick it), and it was not run under the Task-8 settings (those cover the selected `dept` variant and `item`).
+- tuned_shared chose cover = 3 (the upper bound of the cover range [1, 3]) in 6 of 8 main / budget1.2 windows (store_delivery: 0 of 4). All methods share this range, so the bound was often active and results could change with a wider range; it was not widened because that would mean changing the design after seeing results (choices in `results/tuned_shared_params.csv`).
 - Powell stops when its own convergence test is met, so it used fewer evaluations than the 5,860 budget in some windows.
 - Not re-run under the new scenarios: the cost-ratio sensitivity and residual-scale uncertainty experiments and the open-loop 210-gene GA; their old results are in `results/legacy_shared_split/` and must not be quoted as current.
 - The legacy numerical-method evidence (finite-difference gradient of zero almost everywhere because order quantities are whole cases, L-BFGS-B stalling at its start point, the newsvendor comparison) was not re-run, but it does not depend on the scenario split: it follows from the piecewise-constant objective, which is the same for any scenario set.
