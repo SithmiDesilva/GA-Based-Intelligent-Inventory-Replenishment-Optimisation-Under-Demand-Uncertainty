@@ -6,6 +6,7 @@ Run:  uvicorn api.main:app --reload
 No new modelling: every endpoint calls the existing modules in `src/`
 (simulator, (s,S) baseline, policy GA, experiments helpers) and the saved
 results (`results/ga_policy_params_w*.csv`, `results/hill_policy_genes.csv`,
+`results/tuned_shared_params.csv`,
 `data/processed/scenarios/*.npz`, `models/rf_forecaster.joblib`).
 """
 from __future__ import annotations
@@ -49,7 +50,7 @@ Forecast demand, optimise (s,S) replenishment with a genetic algorithm and place
 * `GET /health` - status, model and config identity
 * `GET /series` - the 30 item/store series
 * `POST /forecast` - 7-day demand forecast for a window
-* `POST /optimise` - GA / baseline / hill-climber policy, day-1 order and expected cost
+* `POST /optimise` - GA / basic rule / tuned rule / hill-climber policy, day-1 order and expected cost
 * `POST /simulate` - evaluate a policy on 1000 scenarios and actual demand
 * `POST /order` - today's orders for one store
 * `GET /results/summary` - the saved evaluation tables (read-only)
@@ -200,6 +201,30 @@ def _cached_hill(seed: int, w: int):
     return None if r is None else np.asarray(r["x"], float)
 
 
+def _tuned_shared(w: int, ratio: float | None) -> tuple[float, float, str]:
+    """tuned_shared's saved (z, cover) for window w: the 'main' setting, or
+    'budget1.2' when budget_ratio is 1.2 (the only other saved budget)."""
+    if ratio is None:
+        setting = "main"
+    elif abs(ratio - 1.2) < 1e-9:
+        setting = "budget1.2"
+    else:
+        raise HTTPException(
+            422, "tuned_shared parameters are saved only for the normal "
+                 "budget (omit budget_ratio) and for budget_ratio 1.2")
+    csv = RESULTS / "tuned_shared_params.csv"
+    if not csv.exists():
+        raise HTTPException(
+            503, "results/tuned_shared_params.csv is missing. Run "
+                 "`python -m src.experiments --stage analyse`.")
+    df = pd.read_csv(csv)
+    row = df[(df.setting == setting) & (df.window == w)]
+    if row.empty:
+        raise HTTPException(503, f"No tuned_shared row for setting "
+                                 f"'{setting}', window {w}")
+    return float(row.z.iloc[0]), float(row.cover.iloc[0]), setting
+
+
 def _genes(w: int, method: str, seed: int, n_gen, ratio,
            gene_sharing: str | None = None) -> tuple:
     """-> (genes [60], ctx, source). Uses saved results unless a re-run is
@@ -207,7 +232,13 @@ def _genes(w: int, method: str, seed: int, n_gen, ratio,
     ctx = _ctx(w, ratio)
     rerun = n_gen is not None or ratio is not None
     if method == "baseline":
-        return ga.baseline_genes(ctx), ctx, "tuned baseline (z, cover=2)"
+        return (ga.baseline_genes(ctx), ctx,
+                "basic rule (rule_z_fixed, z tuned on week 1, cover 2)")
+    if method == "tuned_shared":
+        z, cover, setting = _tuned_shared(w, ratio)
+        return (np.concatenate([np.full(ctx.N, z), np.full(ctx.N, cover)]),
+                ctx, f"tuned rule (tuned_shared, one z and cover per week; "
+                     f"saved, results/tuned_shared_params.csv, {setting})")
     key = (w, method, seed, n_gen, ratio, gene_sharing)
     if key in _GENES:
         return _GENES[key]
@@ -336,7 +367,9 @@ def optimise(req: S.OptimiseRequest):
     stock and expected cost over the 1000 evaluation scenarios.
 
     Default = saved best policy-GA parameters (fast). `n_generations` or
-    `budget_ratio` re-runs the search (policy_ga: ~2 s per generation)."""
+    `budget_ratio` re-runs the search (policy_ga: ~2 s per generation).
+    `baseline` is the basic rule (rule_z_fixed); `tuned_shared` is the tuned
+    rule, read from results/tuned_shared_params.csv (nothing is re-tuned)."""
     t0 = time.perf_counter()
     w = _window(req.window_start)
     x, ctx, source = _genes(w, req.method, req.seed, req.n_generations,
