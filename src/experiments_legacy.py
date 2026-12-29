@@ -46,7 +46,7 @@ from src import scenarios as scn
 
 ROOT = sim.ROOT
 RESULTS = ROOT / "results"
-FIG = RESULTS / "figures"
+FIG = RESULTS / "legacy_shared_split" / "figures"  # legacy figures, kept apart from the current ones
 CACHE = RESULTS / "experiments_cache.pkl"
 TEST_FC = ROOT / "data" / "processed" / "test_forecasts.parquet"
 RUNS_PKL = RESULTS / "ga_policy_runs.pkl"

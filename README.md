@@ -32,7 +32,7 @@ Run from the project root. Runtimes are approximate, on a 12-core laptop.
 | 6. GA | `python -m src.ga --mode checks` | gene-sharing PASS/FAIL checks (a single run: `ga.run_policy_ga`) | 1 min |
 | 7. experiments | `python -m src.experiments --stage all` | `results/` tables, stats, figures, `experiments_report.md` | 2-4 h (main ~1.5 h, joint ~1 h; cached, restartable) |
 
-`python -m src.experiments --stage main|joint|analyse|report` runs one stage; finished jobs are cached in `results/experiments_cache.pkl`. Every behaviour is a flag in `config.yaml` (`scenarios.residual_split`, `baseline.tuned_shared`, `ga_policy.gene_sharing`, `ga_policy.shrinkage_lambda`, `costs.price_basis`, `costs.fixed_cost_mode`, `sim.*`); defaults give the settings used for the headline results. `src/experiments_legacy.py` keeps the earlier (shared-split) experiment code and `results/legacy_shared_split/` its outputs.
+`python -m src.experiments --stage main|joint|analyse|report` runs one stage; finished jobs are cached in `results/experiments_cache.pkl` (about 9 MB; not part of a clean copy, so `--stage analyse` / `report` need `--stage main`, `joint` and `extra` to be run first to rebuild it; the API and tests do not need it). Every behaviour is a flag in `config.yaml` (`scenarios.residual_split`, `baseline.tuned_shared`, `ga_policy.gene_sharing`, `ga_policy.shrinkage_lambda`, `costs.price_basis`, `costs.fixed_cost_mode`, `sim.*`); defaults give the settings used for the headline results. `src/experiments_legacy.py` keeps the earlier (shared-split) experiment code and `results/legacy_shared_split/` its outputs.
 
 ## Tests
 

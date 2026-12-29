@@ -4,7 +4,7 @@ Run:  uvicorn api.main:app --reload     (docs at http://127.0.0.1:8000/docs)
 
 No new modelling: every endpoint calls the existing modules in `src/`
 (simulator, (s,S) baseline, policy GA, experiments helpers) and the saved
-results (`results/ga_policy_params_w*.csv`, `results/experiments_cache.pkl`,
+results (`results/ga_policy_params_w*.csv`, `results/hill_policy_genes.csv`,
 `data/processed/scenarios/*.npz`, `models/rf_forecaster.joblib`).
 """
 from __future__ import annotations
@@ -177,6 +177,15 @@ def _saved_policy(w: int, ctx: ga.GAContext,
 
 
 def _cached_hill(seed: int, w: int):
+    """Saved hill-climber genes: results/hill_policy_genes.csv (written by
+    `python -m src.experiments --stage analyse`), else the experiments
+    cache if present."""
+    csv = RESULTS / "hill_policy_genes.csv"
+    if csv.exists():
+        df = pd.read_csv(csv)
+        row = df[(df.window == w) & (df.seed == seed)]
+        if len(row):
+            return row.filter(regex=r"^x\d+$").iloc[0].to_numpy(float)
     p = RESULTS / "experiments_cache.pkl"
     if not p.exists():
         return None
