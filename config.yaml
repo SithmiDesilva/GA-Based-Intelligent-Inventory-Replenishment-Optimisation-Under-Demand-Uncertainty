@@ -140,7 +140,9 @@ ga_policy:
   # dept = 6 (FOODS_1/2/3), store = 6 (CA_1/TX_1/WI_1). The chromosome is expanded to 60 per-series parameters.
   gene_sharing: series
   shrinkage_lambda: 0.0         # fitness += lambda * mean((z_i - mean z)^2 + (cover_i - mean cover)^2)
-  final_variant: series         # variant used for the headline results / API; set from opt+eval scenarios only (see report)
+  seed_from: baseline          # baseline (rule_z_fixed genes) | tuned_shared (the window's shared z, cover)
+  shrink_target: mean          # mean (of the parameters) | tuned_shared (towards the window's shared z, cover)
+  final_variant: dept           # result of select_final_variant (opt+eval scenario cost only; see results/experiments_report.md). Not read by code: the API serves results/ga_policy_params_w*.csv
   z_bounds: [0.0, 3.0]
   cover_bounds: [1.0, 3.0]
   perturb_sd: [0.1, 0.05]       # sd of the perturbation of z_i, cover_i for seeded individuals

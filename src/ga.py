@@ -402,10 +402,12 @@ def expand_genes(genes, idx: np.ndarray) -> np.ndarray:
     return np.concatenate([genes[:G][idx], genes[G:][idx]])
 
 
-def shrinkage_penalty(x: np.ndarray, N: int) -> float:
-    """mean_i((z_i - mean z)^2 + (cover_i - mean cover)^2) of per-series x."""
+def shrinkage_penalty(x: np.ndarray, N: int, target=None) -> float:
+    """mean_i((z_i - z*)^2 + (cover_i - cover*)^2) of per-series x, with
+    (z*, cover*) = the means of x (default) or a fixed `target` pair."""
     z, c = x[:N], x[N:]
-    return float(np.mean((z - z.mean()) ** 2 + (c - c.mean()) ** 2))
+    tz, tc = (z.mean(), c.mean()) if target is None else target
+    return float(np.mean((z - tz) ** 2 + (c - tc) ** 2))
 
 
 def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
@@ -431,8 +433,21 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
     up = [cfg["z_bounds"][1]] * G + [cfg["cover_bounds"][1]] * G
     n_pop = cfg["population_size"]
 
-    x0_full = baseline_genes(ctx)
-    x0 = np.concatenate([np.full(G, ctx.baseline_z), np.full(G, 2.0)])
+    # seed / shrinkage centre: rule baseline and parameter mean (default) or
+    # the window's tuned_shared (z, cover) (ga_policy.seed_from,
+    # ga_policy.shrink_target)
+    if cfg.get("seed_from", "baseline") == "tuned_shared":
+        xs = tuned_shared_genes(ctx)
+        z0, c0 = float(xs[0]), float(xs[N])
+    else:
+        z0, c0 = float(ctx.baseline_z), 2.0
+    x0_full = np.concatenate([np.full(N, z0), np.full(N, c0)])
+    x0 = np.concatenate([np.full(G, z0), np.full(G, c0)])
+    if cfg.get("shrink_target", "mean") == "tuned_shared":
+        xs = tuned_shared_genes(ctx)
+        target = (float(xs[0]), float(xs[N]))
+    else:
+        target = None
     t0 = time.process_time()      # CPU time: not inflated by parallel jobs
     for _ in range(3):
         policy_run(ctx, x0_full, ctx.opt)
@@ -445,7 +460,7 @@ def run_policy_ga(window: int = 1, seed: int = 1, params: dict | None = None,
     def fit(ind) -> float:
         x = expand_genes(ind, idx)
         f = policy_run(ctx, x, demand)["mean_total_cost"]
-        return f + lam * shrinkage_penalty(x, N) if lam else f
+        return f + lam * shrinkage_penalty(x, N, target) if lam else f
 
     def clip(ind):
         for g in range(len(ind)):

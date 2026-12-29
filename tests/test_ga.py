@@ -69,3 +69,22 @@ def test_tuned_defaults_in_config():
     assert cfg["population_size"] == 40 and cfg["sbx_eta"] == 5
     assert cfg["poly_indpb_k"] == 5 and cfg["max_evals"] == 5860
     assert cfg["gene_sharing"] == "series" and cfg["shrinkage_lambda"] == 0
+
+
+def test_shrinkage_towards_fixed_target():
+    x = np.r_[np.full(30, 1.0), np.full(30, 2.0)]
+    assert ga.shrinkage_penalty(x, 30, (1.0, 2.0)) == 0
+    assert ga.shrinkage_penalty(x, 30, (0.0, 2.0)) == pytest.approx(1.0)
+
+
+def test_seed_from_tuned_shared(ctx):
+    """seed_from / shrink_target = tuned_shared: the seeded individual is the
+    window's shared (z, cover), so the GA can never end worse than it."""
+    shared = ga.tuned_shared_genes(ctx)
+    f_shared = ga.policy_run(ctx, shared, ctx.opt)["mean_total_cost"]
+    r = ga.run_policy_ga(1, 1, {"gene_sharing": "dept", "max_evals": 80,
+                                "shrinkage_lambda": 2.0,
+                                "seed_from": "tuned_shared",
+                                "shrink_target": "tuned_shared"}, ctx=ctx)
+    assert r["baseline_fitness"] == pytest.approx(f_shared)
+    assert r["best_fitness"] <= f_shared + 1e-9
