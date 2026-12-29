@@ -61,8 +61,52 @@ def test_optimise_baseline_and_cached_hill_climber():
     h = client.post("/optimise", json={"window_start": W1,
                                        "method": "hill_climber", "seed": 1})
     assert b.status_code == 200 and h.status_code == 200
+    assert b.json()["source"].startswith("basic rule (rule_z_fixed")
     assert h.json()["source"] == "saved"
     assert h.json()["expected_cost"]["mean"] > 0
+
+
+def test_optimise_tuned_shared_uses_saved_params():
+    import pandas as pd
+    saved = pd.read_csv(Path(__file__).resolve().parents[1]
+                        / "results" / "tuned_shared_params.csv")
+    row = saved[(saved.setting == "main") & (saved.window == 1)].iloc[0]
+    r = client.post("/optimise", json={"window_start": W1,
+                                       "method": "tuned_shared"})
+    assert r.status_code == 200
+    j = r.json()
+    assert "tuned_shared" in j["source"] and j["method"] == "tuned_shared"
+    assert {s["z"] for s in j["series"]} == {row.z}
+    assert {s["cover_days"] for s in j["series"]} == {row.cover}
+    assert j["expected_cost"]["mean"] > 0 and len(j["series"]) == 30
+    # budget1.2 has its own saved row; other ratios have none
+    b = client.post("/optimise", json={"window_start": W1, "method":
+                                       "tuned_shared", "budget_ratio": 1.2})
+    row12 = saved[(saved.setting == "budget1.2") & (saved.window == 1)].iloc[0]
+    assert b.status_code == 200 and "budget1.2" in b.json()["source"]
+    assert {s["z"] for s in b.json()["series"]} == {row12.z}
+    bad = client.post("/optimise", json={"window_start": W1, "method":
+                                         "tuned_shared", "budget_ratio": 2.0})
+    assert bad.status_code == 422
+
+
+def test_tuned_shared_matches_saved_results():
+    """Saved params = re-tuning on week 1's opt scenarios, and their cost on
+    real demand = results/actual_cost_by_window.csv."""
+    import pandas as pd
+    import src.ga as ga
+    root = Path(__file__).resolve().parents[1]
+    x = ga.tuned_shared_genes(ga.GAContext(1))
+    r = client.post("/optimise", json={"window_start": W1,
+                                       "method": "tuned_shared"}).json()
+    assert np.allclose(x, [s["z"] for s in r["series"]]
+                       + [s["cover_days"] for s in r["series"]])
+    sim = client.post("/simulate", json={"window_start": W1,
+                                         "method": "tuned_shared"})
+    assert sim.status_code == 200 and sim.json()["policy"] == "tuned_shared"
+    acw = pd.read_csv(root / "results" / "actual_cost_by_window.csv")
+    want = acw.loc[acw.method == "tuned_shared", "w1"].iloc[0]
+    assert sim.json()["actual_demand"]["cost_mean"] == pytest.approx(want)
 
 
 @pytest.mark.parametrize("mode,groups", [("dept", 3), ("item", 10)])
